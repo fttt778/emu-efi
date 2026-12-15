@@ -180,7 +180,40 @@ python examples/readfile.py    # locate -> open volume -> open -> read -> close
 python examples/writefile.py   # fail-safe write: write temp, flush, rename
 python examples/getvar.py      # RuntimeServices->GetVariable, present and absent
 python examples/sysinfo.py     # a real program: firmware vendor, console, clock
+python examples/snake.py       # a game, with the input and loop safety story
 python examples/wrong_slot.py  # the bug this exists for: right status, blank screen
+```
+
+### The game, and the part that matters more than the game
+
+`snake.py` runs a playable snake on the emulated firmware. The board is drawn
+with `SetCursorPosition` + `OutputString`, input comes through
+`ConIn.ReadKeyStroke`, and a watchdog is armed on entry and disarmed on exit.
+The rules live in Python and are tested without a CPU; the generated assembly
+is the part that goes through the firmware.
+
+The reason it is worth reading is not the game. A UEFI application that spins
+waiting for a key hangs a real machine, and that failure mode is easy to write
+by accident. Four things bound it, and each is proved by a test:
+
+| Bound | What it stops |
+|---|---|
+| every turn polls a fixed number of times | a turn that waits forever |
+| the game ends after `MAX_TURNS` | a session that never finishes |
+| a run of empty polls ends the game | an idle machine holding the firmware |
+| `Emulator(max_instructions=...)` | a program that ignores all of the above |
+
+The last one is the backstop, and it is not theoretical: pointed at a hand
+written infinite poll loop, it stops it at 300,000 instructions in 0.27 seconds
+with `instruction budget exhausted`. Without it the emulator would hang
+instead, which is the same failure a real machine has.
+
+```python
+from examples import snake
+
+game, emu = snake.play(keys=[], max_turns=10)   # no input at all
+assert emu.fault is None                        # it still finished
+assert game.turns == 10
 ```
 
 `sysinfo` is the one to read first if you want to see what the emulator is for
@@ -218,7 +251,7 @@ pip install -e .[build,test]
 pytest
 ```
 
-220 tests, about 3 seconds, no firmware images and no external binaries.
+246 tests, about 3 seconds, no firmware images and no external binaries.
 
 One environment note that costs an afternoon if you hit it: Unicorn probes
 memory by triggering and catching access violations, and on Windows

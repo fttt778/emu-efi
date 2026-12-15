@@ -170,6 +170,14 @@ DEVICE_PATH_PROTOCOL = Struct("EFI_DEVICE_PATH_PROTOCOL", None, (
     Field(0x02, "Length", "UINT8[2]"),
 ), "Variable-length; Length is little-endian and includes the 4-byte header.")
 
+INPUT_KEY = Struct("EFI_INPUT_KEY", 0x04, (
+    Field(0x00, "ScanCode", "UINT16",
+          "0 means a Unicode character arrived; non-zero means a special key."),
+    Field(0x02, "UnicodeChar", "CHAR16",
+          "0 when ScanCode is non-zero."),
+), "Four bytes, not eight: two UINT16-width fields with no padding after "
+   "them. Arrow keys arrive as ScanCode 0x01..0x04 and leave UnicodeChar zero.")
+
 FILE_INFO = Struct("EFI_FILE_INFO", None, (
     Field(0x00, "Size", "UINT64"),
     Field(0x08, "FileSize", "UINT64"),
@@ -212,7 +220,7 @@ STRUCTS = {
     s.name: s for s in (
         TABLE_HEADER, SYSTEM_TABLE, LOADED_IMAGE, MEMORY_DESCRIPTOR,
         EFI_TIME, DEVICE_PATH_PROTOCOL, FILE_INFO, SIMPLE_TEXT_OUTPUT_MODE,
-        GFX_MODE_INFO,
+        GFX_MODE_INFO, INPUT_KEY,
     )
 }
 

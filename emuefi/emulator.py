@@ -282,6 +282,16 @@ class Emulator:
         self._next_handle = 0x1000
 
         self.output = []       # console text chunks, in order
+        # The console as a grid. OutputString writes at the cursor and advances
+        # it; SetCursorPosition moves it; ClearScreen blanks it. A guest that
+        # draws by position -- a game board, a table, a progress bar -- needs
+        # this, and without it the text arrives in cursor order with no notion
+        # of where it landed.
+        self.columns = 80
+        self.rows = 25
+        self.console = [[" "] * self.columns for _ in range(self.rows)]
+        self.cursor_col = 0
+        self.cursor_row = 0
         self.trace = []        # (name, status) in call order
         self.notes = []        # emulator annotations
         self.mem_writes = []   # writes into the image, capped
@@ -387,8 +397,41 @@ class Emulator:
     # ============================================================== convenience
     @property
     def screen(self):
-        """Everything the guest wrote to ConOut, as one string."""
+        """Every chunk the guest wrote to ConOut, concatenated, control
+        characters included.
+
+        This is the transcript, not the picture: it keeps ``\\r\\n`` as written
+        and ignores where the cursor was. Assertions about what a program said
+        belong here, because that is the byte sequence it asked for.
+
+        For a program that draws by position -- a game board, a table -- use
+        :attr:`display`, which renders the 80x25 grid.
+        """
         return "".join(self.output)
+
+    @property
+    def display(self):
+        """The console grid as text, one line per row, trailing blanks trimmed.
+
+        This is the picture. It answers "what would someone looking at the
+        screen see", which is a different question from "what did the guest
+        write" -- ``screen`` answers the second, and for a program that moves
+        the cursor they diverge.
+        """
+        rows = ["".join(row).rstrip() for row in self.console]
+        while rows and not rows[-1]:
+            rows.pop()
+        return "\n".join(rows) if rows else ""
+
+    @property
+    def screen_lines(self):
+        """The grid as-is: all 25 rows, each exactly ``columns`` wide.
+
+        Use this when position matters -- a game board, a table -- because
+        ``display`` trims and therefore hides the difference between a blank
+        cell and no cell at all.
+        """
+        return ["".join(row) for row in self.console]
 
     def note(self, text):
         self.notes.append(text)
@@ -475,14 +518,14 @@ class Emulator:
         output = self._shim("ConOut.OutputString", self.h_output_string)
         test = self._shim("ConOut.TestString", lambda uc: C.EFI_SUCCESS)
         query = self._shim("ConOut.QueryMode", self.h_conout_query_mode)
-        setattr_mode = self._shim("ConOut.SetMode", lambda uc: C.EFI_SUCCESS)
+        setattr_mode = self._shim("ConOut.SetMode", self.h_conout_set_mode)
         setattr_attr = self._shim("ConOut.SetAttribute", lambda uc: C.EFI_SUCCESS)
-        clear = self._shim("ConOut.ClearScreen", lambda uc: C.EFI_SUCCESS)
+        clear = self._shim("ConOut.ClearScreen", self.h_conout_clear)
         # SetCursorPosition is its own slot, not an alias of SetMode. Sharing
         # the SetMode address made the trace report a SetMode call whenever a
         # guest moved the cursor, which hid the very thing the trace is for.
         set_cursor = self._shim("ConOut.SetCursorPosition",
-                                lambda uc: C.EFI_SUCCESS)
+                                self.h_conout_set_cursor)
 
         # Nine function pointers occupy 0x00..0x40. EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL
         # then has a tenth member, ``Mode``, a pointer to
@@ -974,6 +1017,67 @@ class Emulator:
     def h_output_string(self, uc):
         text = self.get_utf16(self._arg(uc, 2))
         self.output.append(text)
+        self._draw(text)
+        return C.EFI_SUCCESS
+
+    def _draw(self, text):
+        """Write ``text`` into the console grid at the cursor.
+
+        The control characters a text console actually acts on are handled;
+        everything else is placed as-is. A character off the edge is dropped
+        rather than wrapping, because wrapping is a per-mode policy the spec
+        leaves to the firmware and guessing it here would make ``screen`` lie
+        about a layout the guest did not intend.
+        """
+        for ch in text:
+            if ch == "\r":
+                self.cursor_col = 0
+                continue
+            if ch == "\n":
+                self.cursor_row += 1
+                if self.cursor_row >= self.rows:
+                    self._scroll()
+                continue
+            if ch == "\b":
+                if self.cursor_col > 0:
+                    self.cursor_col -= 1
+                continue
+            if self.cursor_col < self.columns and self.cursor_row < self.rows:
+                self.console[self.cursor_row][self.cursor_col] = ch
+            self.cursor_col += 1
+
+    def _scroll(self):
+        """Scroll up one line, as a terminal does when the cursor leaves the last row."""
+        self.console.pop(0)
+        self.console.append([" "] * self.columns)
+        self.cursor_row = self.rows - 1
+
+    def h_conout_clear(self, uc):
+        self.console = [[" "] * self.columns for _ in range(self.rows)]
+        self.cursor_col = 0
+        self.cursor_row = 0
+        return C.EFI_SUCCESS
+
+    def h_conout_set_cursor(self, uc):
+        col = self._arg(uc, 2)
+        row = self._arg(uc, 3)
+        # A position outside the screen is a caller bug, and the spec says so:
+        # return EFI_UNSUPPORTED rather than clamping, so it is visible.
+        if col >= self.columns or row >= self.rows:
+            return C.EFI_UNSUPPORTED
+        self.cursor_col = int(col)
+        self.cursor_row = int(row)
+        return C.EFI_SUCCESS
+
+    def h_conout_set_mode(self, uc):
+        mode = self._arg(uc, 2)
+        if mode > 1:
+            return C.EFI_UNSUPPORTED
+        # Keep the Mode struct in step: a guest that calls SetMode and then
+        # reads ConOut->Mode->Mode must see what it just asked for.
+        self.write_u32(self.conout_mode + 0x04, int(mode))
+        self.cursor_col = 0
+        self.cursor_row = 0
         return C.EFI_SUCCESS
 
     def h_conout_query_mode(self, uc):
@@ -988,9 +1092,9 @@ class Emulator:
         if mode > 1:
             return C.EFI_UNSUPPORTED
         if cols_p:
-            self.write_u64(cols_p, 80)
+            self.write_u64(cols_p, self.columns)
         if rows_p:
-            self.write_u64(rows_p, 25)
+            self.write_u64(rows_p, self.rows)
         return C.EFI_SUCCESS
 
     def h_read_key(self, uc):
