@@ -12,8 +12,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.9", "3.12"]
+        include:
+          # ubuntu-latest is 26.04, whose image no longer carries Python 3.9
+          # (3.9 is EOL and absent from the versions manifest). Keep the floor
+          # covered on Windows, where 3.9 is still published.
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.9"
+          - os: windows-latest
+            python: "3.12"
 
     steps:
       - uses: actions/checkout@v4
