@@ -58,20 +58,39 @@ LINK_FLAGS_MINGW = (
     "-Wl,--file-alignment,0x200",
 )
 
-#: Link flags for a Linux-hosted gcc, whose ``ld.bfd`` has no PE emulation at
-#: all. ``--subsystem`` is a mingw extension; passing it there fails with
-#: "unrecognized option '--subsystem'" before the linker reads anything else.
+#: Linker script for the ELF route.
 #:
-#: The route is the one EDK2's own GCC toolchain takes: link a position-fixed
-#: ELF at the addresses the image wants, then let ``objcopy -O pei-x86-64``
-#: rewrite the container and stamp the subsystem. Only flags every ld
-#: understands are passed here -- nothing mingw-specific -- because the whole
-#: point of this branch is that the linker is not mingw.
+#: The image must have its lowest section at exactly 0x1000, because
+#: ``objcopy`` derives ``SizeOfImage`` from the span of the sections it is
+#: given and the PE header assumes the base covers all of them. Letting the
+#: default script place ``.text`` wherever it likes produced an image whose
+#: declared size was the whole address space -- 4095 MiB on the CI runner --
+#: because the sections started at a high address while the ELF's base was 0.
+#:
+#: Fixed addresses, no ``.interp``, no dynamic section: this is a freestanding
+#: image, not a hosted program.
+LINKER_SCRIPT = """\
+ENTRY(efi_main)
+SECTIONS
+{
+  . = 0x1000;
+  .text : { *(.text) *(.text.*) }
+  . = ALIGN(0x1000);
+  .rdata : { *(.rdata) *(.rdata.*) *(.rodata) *(.rodata.*) }
+  . = ALIGN(0x1000);
+  .data : { *(.data) *(.data.*) }
+  . = ALIGN(0x1000);
+  .pdata : { *(.pdata) *(.pdata.*) }
+  . = ALIGN(0x1000);
+  .xdata : { *(.xdata) *(.xdata.*) }
+  /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
+}
+"""
+
+#: Link flags for the ELF route. Only flags every ``ld`` understands.
 LINK_FLAGS_ELF = (
     "-nostdlib",
-    "-Wl,-e,efi_main",
     "-Wl,--build-id=none",
-    "-Wl,-Ttext-segment=0x1000",
 )
 
 #: Names a compiler is normally found under.
@@ -142,8 +161,7 @@ def linker_can_emit_pe(compiler):
         command = [compiler, "-nostdlib", "-Wl,--subsystem,10",
                    "-Wl,-e,f", "-o", str(target), str(source)]
         try:
-            probe = subprocess.run(command, cwd=workdir, capture_output=True,
-                                   text=True, timeout=120)
+            probe = _run(command, workdir, timeout=120)
         except (OSError, subprocess.SubprocessError):    # pragma: no cover
             return False
         return probe.returncode == 0
@@ -243,7 +261,22 @@ def _link_then_convert(compiler, source_path, output_path, workdir,
     ELF at the same virtual addresses and the container is rewritten. The
     ``--subsystem`` that mingw's ld takes as a link option is an objcopy option
     here.
+
+    This only works when the *compiler* also targets ELF. A mingw gcc compiles
+    ``.pdata`` with ``IMAGE_REL_AMD64_ADDR32NB`` relocations -- PE's 32-bit
+    image-relative form -- and an ELF linker has no way to satisfy them, so the
+    link fails with ``relocation truncated to fit``. That is not a fallback to
+    paper over: it means the correct route for this toolchain is the other one,
+    and ``linker_can_emit_pe`` should have said so.
     """
+    target = _target_triple(compiler)
+    if "mingw" in target or "windows" in target or "msvc" in target:
+        raise BuildError(
+            "this compiler (%s) targets %s but its linker does not accept "
+            "--subsystem, so neither route can build an image. Use a mingw "
+            "toolchain with PE linking, or a native Linux gcc."
+            % (os.path.basename(compiler), target or "an unknown target"))
+
     objcopy = objcopy_for(compiler)
     if objcopy is None:
         raise BuildError(
@@ -253,14 +286,16 @@ def _link_then_convert(compiler, source_path, output_path, workdir,
             % os.path.basename(compiler))
 
     elf = output_path.with_suffix(".elf")
+    script = workdir / "uefi.ld"
+    script.write_text(LINKER_SCRIPT, encoding="utf-8")
     command = [compiler, *COMPILE_FLAGS, *LINK_FLAGS_ELF,
-               *extra_flags, "-o", str(elf), str(source_path)]
+               "-Wl,-T,%s" % script, *extra_flags,
+               "-o", str(elf), str(source_path)]
     _run_or_raise(command, workdir, elf)
 
     convert = [objcopy, "-O", "pei-x86-64", "--subsystem", "10",
                "--image-base", "0x100000", str(elf), str(output_path)]
-    converted = subprocess.run(convert, cwd=workdir, capture_output=True,
-                               text=True, timeout=300)
+    converted = _run(convert, workdir)
     with contextlib.suppress(OSError):
         elf.unlink()
     if converted.returncode != 0:
@@ -281,8 +316,7 @@ def _link_then_convert(compiler, source_path, output_path, workdir,
 
 def _run_or_raise(command, workdir, expected):
     """Run a build command; turn any failure into a ``BuildError``."""
-    built = subprocess.run(command, cwd=workdir, capture_output=True,
-                           text=True, timeout=300)
+    built = _run(command, workdir)
     if built.returncode != 0:
         raise BuildError("%s failed (%d):\n%s"
                          % (os.path.basename(command[0]), built.returncode,
@@ -290,6 +324,31 @@ def _run_or_raise(command, workdir, expected):
     if not expected.exists():
         raise BuildError("%s reported success but wrote nothing"
                          % os.path.basename(command[0]))
+
+
+def _target_triple(compiler):
+    """What ``compiler -dumpmachine`` says, lowercased. Empty when it fails."""
+    try:
+        probe = _run([compiler, "-dumpmachine"], pathlib.Path.cwd(),
+                     timeout=60)
+    except (OSError, subprocess.SubprocessError):    # pragma: no cover
+        return ""
+    return (probe.stdout or "").strip().lower()
+
+
+def _run(command, workdir, timeout=300):
+    """Run a build command and capture its output as text, safely.
+
+    ``text=True`` alone decodes with the locale encoding, which on a
+    Chinese-locale Windows is GBK -- so a compiler whose diagnostics contain a
+    non-UTF-8 byte makes the *decoder* raise inside a reader thread, and the
+    traceback replaces the compiler's message. The error being reported is
+    usually the interesting one, so it is decoded as UTF-8 with replacement:
+    a mojibake build error is recoverable, a lost one is not.
+    """
+    return subprocess.run(command, cwd=workdir, capture_output=True,
+                          timeout=timeout, text=True,
+                          encoding="utf-8", errors="replace")
 
 
 def _check_image(path):
