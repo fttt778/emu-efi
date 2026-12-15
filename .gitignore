@@ -10,3 +10,4 @@ venv/
 out/
 *.efi
 *.img
+.git-commit-msg
