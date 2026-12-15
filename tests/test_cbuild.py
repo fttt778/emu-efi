@@ -143,3 +143,64 @@ def test_the_produced_image_has_the_subsystem_firmware_needs():
         pe = PEImage(image.read_bytes(), source=str(image))
     assert pe.machine == 0x8664
     assert pe.subsystem == 10
+
+
+# ------------------------------------------------------- rejecting the output
+@requires_cc
+def test_a_bloated_image_is_rejected():
+    """A build that reports success and writes an unusable image is worse than
+    one that fails: the failure moves to whoever runs it next.
+
+    The case that produced this check: converting an ELF whose sections sit at
+    addresses the image base cannot cover yields a PE claiming to be a gigabyte.
+    The entry point *is* inside that claimed size, so a positional test passes
+    and the emulator then faults a gigabyte away from anything.
+    """
+    import struct
+
+    with tempfile.TemporaryDirectory(prefix="emuefi-cb-") as directory:
+        workdir = pathlib.Path(directory)
+        source = workdir / "main.c"
+        source.write_text(MINIMAL, encoding="utf-8")
+        image = cbuild.build(source, workdir / "main.efi", compiler=CC)
+        data = bytearray(image.read_bytes())
+
+    # Inflate SizeOfImage, exactly as a bad link does.
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    opt = e_lfanew + 24
+    struct.pack_into("<I", data, opt + 56, 0x3FF00000)
+    inflated = pathlib.Path(tempfile.mkdtemp(prefix="emuefi-cb-bad-"))
+    target = inflated / "bad.efi"
+    target.write_bytes(bytes(data))
+    try:
+        with pytest.raises(cbuild.BuildError) as caught:
+            cbuild._check_image(target)
+        assert "broken link" in str(caught.value).lower()
+    finally:
+        import shutil
+        shutil.rmtree(inflated, ignore_errors=True)
+
+
+@requires_cc
+def test_a_non_pe_file_is_rejected():
+    with tempfile.TemporaryDirectory(prefix="emuefi-cb-") as directory:
+        target = pathlib.Path(directory) / "not.efi"
+        target.write_bytes(b"this is not an image at all")
+        with pytest.raises(cbuild.BuildError):
+            cbuild._check_image(target)
+
+
+@requires_cc
+def test_the_pe_probe_agrees_with_what_the_build_does():
+    """If the probe says direct linking works, a direct build must work.
+
+    The probe and the build used to be independent guesses about the linker.
+    This ties them together: whichever route the probe selects is the route the
+    build takes, and it must produce an image.
+    """
+    with tempfile.TemporaryDirectory(prefix="emuefi-cb-") as directory:
+        workdir = pathlib.Path(directory)
+        source = workdir / "main.c"
+        source.write_text(MINIMAL, encoding="utf-8")
+        image = cbuild.build(source, workdir / "main.efi", compiler=CC)
+        assert image.exists() and image.stat().st_size > 512

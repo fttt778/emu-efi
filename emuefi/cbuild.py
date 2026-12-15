@@ -31,10 +31,12 @@ The image base and entry name match :mod:`emuefi.pebuild`, so
 there without extra configuration.
 """
 
+import contextlib
 import os
 import pathlib
 import shutil
 import subprocess
+import tempfile
 
 #: Flags that must not be dropped; see the module docstring.
 COMPILE_FLAGS = (
@@ -47,7 +49,8 @@ COMPILE_FLAGS = (
     "-Wextra",
 )
 
-LINK_FLAGS = (
+#: Link flags for a mingw or Windows-hosted linker, which speaks PE.
+LINK_FLAGS_MINGW = (
     "-Wl,--subsystem,10",
     "-Wl,-e,efi_main",
     "-Wl,--image-base,0x100000",
@@ -55,8 +58,31 @@ LINK_FLAGS = (
     "-Wl,--file-alignment,0x200",
 )
 
+#: Link flags for a Linux-hosted gcc, whose ``ld.bfd`` has no PE emulation at
+#: all. ``--subsystem`` is a mingw extension; passing it there fails with
+#: "unrecognized option '--subsystem'" before the linker reads anything else.
+#:
+#: The route is the one EDK2's own GCC toolchain takes: link a position-fixed
+#: ELF at the addresses the image wants, then let ``objcopy -O pei-x86-64``
+#: rewrite the container and stamp the subsystem. Only flags every ld
+#: understands are passed here -- nothing mingw-specific -- because the whole
+#: point of this branch is that the linker is not mingw.
+LINK_FLAGS_ELF = (
+    "-nostdlib",
+    "-Wl,-e,efi_main",
+    "-Wl,--build-id=none",
+    "-Wl,-Ttext-segment=0x1000",
+)
+
 #: Names a compiler is normally found under.
 NAMES = ("gcc", "clang", "cc")
+
+#: Ceiling on a built image's declared size, in bytes. A UEFI application is
+#: tens of kilobytes; the largest firmware binaries on a normal machine are a
+#: couple of megabytes. Anything past this means the link placed sections at
+#: addresses the image base does not cover -- which objcopy turns into a huge
+#: declared size rather than an error.
+MAX_IMAGE_SIZE = 64 * 1024 * 1024
 
 
 class BuildError(Exception):
@@ -94,6 +120,53 @@ def find_compiler(explicit=None):
     return _from_fetch_script()
 
 
+def linker_can_emit_pe(compiler):
+    """True when this compiler's linker accepts ``--subsystem``.
+
+    Not a guess from ``os.name`` and not a guess from the target triple: a
+    Linux gcc driving the host's ``ld.bfd`` has no PE emulation and rejects
+    ``--subsystem`` as an unknown option, while a mingw gcc links PE in one
+    step. Both are "gcc on the machine", and a CI container can hold either.
+
+    The way to tell is to ask, with the smallest possible link. String
+    matching on ``ld --version`` was tried and is worse: it reports the
+    emulation only in some builds, and the failure it predicts is one the link
+    itself would report anyway. A probe link costs a few milliseconds and
+    cannot be wrong about the thing it is actually testing.
+    """
+    with tempfile.TemporaryDirectory(prefix="emuefi-probe-") as directory:
+        workdir = pathlib.Path(directory)
+        source = workdir / "probe.c"
+        source.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+        target = workdir / "probe.efi"
+        command = [compiler, "-nostdlib", "-Wl,--subsystem,10",
+                   "-Wl,-e,f", "-o", str(target), str(source)]
+        try:
+            probe = subprocess.run(command, cwd=workdir, capture_output=True,
+                                   text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):    # pragma: no cover
+            return False
+        return probe.returncode == 0
+
+
+def objcopy_for(compiler):
+    """The ``objcopy`` that goes with ``compiler``, or ``None``.
+
+    Looks beside the compiler first: a mingw toolchain keeps its binutils
+    together, and the copy on ``PATH`` may belong to a different target.
+    """
+    directory = pathlib.Path(compiler).resolve().parent
+    for name in ("objcopy", "objcopy.exe"):
+        candidate = directory / name
+        if candidate.exists():
+            return str(candidate)
+    for name in ("objcopy", "llvm-objcopy"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def _from_fetch_script():
     """Ask ``tools/fetch_cc.py`` where it installed its kit, if it did."""
     import sys
@@ -118,6 +191,13 @@ def build(source_path, output_path, compiler=None, extra_flags=()):
     Returns the output path. Raises :class:`BuildError` with the compiler's own
     diagnostics, because a link error about an undefined ``printf`` is a much
     better message than "build failed".
+
+    Two routes, chosen by what the linker can do:
+
+    * a PE-capable linker (mingw, which is what a Windows host has) links the
+      EFI image in one step;
+    * everything else compiles to ELF and ``objcopy`` rewrites it to
+      ``pei-x86-64``, which is how EDK2's own GCC toolchain does it.
     """
     source_path = pathlib.Path(source_path)
     output_path = pathlib.Path(output_path)
@@ -139,15 +219,119 @@ def build(source_path, output_path, compiler=None, extra_flags=()):
         header.write_text(cheader.generate(), encoding="utf-8")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    command = [compiler, *COMPILE_FLAGS, *LINK_FLAGS, *extra_flags,
+    if linker_can_emit_pe(compiler):
+        return _link_directly(compiler, source_path, output_path, workdir,
+                              extra_flags)
+    return _link_then_convert(compiler, source_path, output_path, workdir,
+                              extra_flags)
+
+
+def _link_directly(compiler, source_path, output_path, workdir, extra_flags):
+    """One step: gcc compiles and links a PE image with subsystem 10."""
+    command = [compiler, *COMPILE_FLAGS, *LINK_FLAGS_MINGW, *extra_flags,
                "-o", str(output_path), str(source_path)]
+    _run_or_raise(command, workdir, output_path)
+    _check_image(output_path)
+    return output_path
+
+
+def _link_then_convert(compiler, source_path, output_path, workdir,
+                       extra_flags):
+    """Two steps: ELF via gcc, then objcopy to ``pei-x86-64``.
+
+    ``ld.bfd`` on a Linux host has no PE emulation, so the image is linked as
+    ELF at the same virtual addresses and the container is rewritten. The
+    ``--subsystem`` that mingw's ld takes as a link option is an objcopy option
+    here.
+    """
+    objcopy = objcopy_for(compiler)
+    if objcopy is None:
+        raise BuildError(
+            "this compiler's linker cannot emit PE directly (%s), and no "
+            "objcopy was found to convert the ELF it produces. Install "
+            "binutils, or use a mingw toolchain."
+            % os.path.basename(compiler))
+
+    elf = output_path.with_suffix(".elf")
+    command = [compiler, *COMPILE_FLAGS, *LINK_FLAGS_ELF,
+               *extra_flags, "-o", str(elf), str(source_path)]
+    _run_or_raise(command, workdir, elf)
+
+    convert = [objcopy, "-O", "pei-x86-64", "--subsystem", "10",
+               "--image-base", "0x100000", str(elf), str(output_path)]
+    converted = subprocess.run(convert, cwd=workdir, capture_output=True,
+                               text=True, timeout=300)
+    with contextlib.suppress(OSError):
+        elf.unlink()
+    if converted.returncode != 0:
+        raise BuildError("objcopy failed (%d):\n%s"
+                         % (converted.returncode,
+                            (converted.stderr or converted.stdout).strip()))
+    if not output_path.exists():
+        raise BuildError("objcopy reported success but wrote nothing")
+
+    # The conversion is the step most likely to produce something that looks
+    # like an image and is not one: objcopy rewrites the container but cannot
+    # change whether the ELF's addresses made sense. Checking the result here
+    # turns "it built, and then the emulator faulted on address 0x3ff00000"
+    # into a message about the build.
+    _check_image(output_path)
+    return output_path
+
+
+def _run_or_raise(command, workdir, expected):
+    """Run a build command; turn any failure into a ``BuildError``."""
     built = subprocess.run(command, cwd=workdir, capture_output=True,
                            text=True, timeout=300)
     if built.returncode != 0:
-        detail = (built.stderr or built.stdout or "").strip()
         raise BuildError("%s failed (%d):\n%s"
-                         % (os.path.basename(compiler), built.returncode,
-                            detail))
-    if not output_path.exists():
-        raise BuildError("the compiler reported success but wrote nothing")
-    return output_path
+                         % (os.path.basename(command[0]), built.returncode,
+                            (built.stderr or built.stdout).strip()))
+    if not expected.exists():
+        raise BuildError("%s reported success but wrote nothing"
+                         % os.path.basename(command[0]))
+
+
+def _check_image(path):
+    """Reject an image whose header says it is not loadable.
+
+    A build tool that reports success and writes something unusable is worse
+    than one that fails, because the failure moves to whoever runs it next. The
+    three properties checked are the ones firmware needs and that a wrong link
+    gets wrong: the machine, the subsystem, and an entry point that lands
+    inside the image.
+    """
+    from .pe import PEImage
+
+    try:
+        pe = PEImage(path.read_bytes(), source=str(path))
+    except (OSError, ValueError) as exc:
+        raise BuildError("the linker produced something that is not a PE "
+                         "image: %s" % exc) from exc
+
+    if pe.machine != 0x8664:
+        raise BuildError("built a machine=0x%04x image, not x86-64"
+                         % pe.machine)
+    if pe.subsystem != 10:
+        raise BuildError(
+            "built a subsystem=%d image; firmware only loads 10 "
+            "(EFI application)" % pe.subsystem)
+    if not (0 < pe.entry < pe.size_of_image):
+        raise BuildError(
+            "the entry point RVA (0x%x) is outside the image (0x%x bytes); "
+            "the link put the sections somewhere the image base does not "
+            "cover" % (pe.entry, pe.size_of_image))
+
+    # The size, not just the entry, is what a wrong link gets wrong -- and it
+    # gets it wrong in a way the entry check cannot see, because both numbers
+    # inflate together. ``objcopy`` on an ELF whose sections start at a
+    # negative RVA produces an image claiming to be a gigabyte; the entry
+    # "is inside it", so a positional test says fine. A real UEFI application
+    # is small, and an image that reports more than 64 MiB is a broken link
+    # rather than a large program.
+    if pe.size_of_image > MAX_IMAGE_SIZE:
+        raise BuildError(
+            "the linked image claims to be %.1f MiB; a UEFI application that "
+            "size is a broken link (the sections were placed at addresses the "
+            "image base cannot cover)"
+            % (pe.size_of_image / (1024 * 1024)))
