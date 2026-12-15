@@ -49,7 +49,10 @@ commands:
   run IMAGE              execute an application against virtual firmware
   header                 print a C header generated from the catalogue
   image EFI OUT.img      wrap an EFI application in a bootable FAT32 disk image
-         image EFI OUT.img --label NAME
+        image EFI OUT.img --label NAME
+  drivers [DIR]          describe a system's kernel drivers
+        drivers --verbose          every file, not just the interesting ones
+        drivers --json             machine-readable
 
 options for every command:
   --json                 machine-readable output
@@ -513,6 +516,62 @@ def cmd_image(args):
     return 0
 
 
+# --------------------------------------------------------- drivers command
+def cmd_drivers(args):
+    """Describe a system's kernel drivers.
+
+    Reads files and the service database; loads nothing and calls nothing. The
+    interesting output is the two lines that matter most about a driver: when it
+    loads, and whether its sections look like compiler output.
+    """
+    from . import drivers
+
+    rest = [a for a in args if not a.startswith("--")]
+    directory = rest[0] if rest else None
+    as_json = "--json" in args
+    verbose = "--verbose" in args or "-v" in args
+
+    found = drivers.scan(directory)
+    services = drivers.service_start_types()
+
+    if as_json:
+        return _json({
+            "drivers": [
+                {
+                    "name": info.name,
+                    "path": info.path,
+                    "size": info.size,
+                    "subsystem": info.subsystem,
+                    "is_windows_driver": info.is_windows_driver,
+                    "is_efi": info.is_efi,
+                    "sections": [
+                        {"name": s.name, "vsize": s.vsize,
+                         "raw_size": s.raw_size,
+                         "characteristics": "0x%08x" % s.characteristics}
+                        for s in info.sections
+                    ],
+                    "notes": info.notes,
+                    "error": info.error,
+                }
+                for info in found
+            ],
+            "early_loaders": [
+                {"name": info.name,
+                 "start": drivers.START_TYPES.get(start, start),
+                 "group": group}
+                for info, start, group, _image
+                in drivers.early_loaders(found, services)
+            ],
+        })
+
+    if not found:
+        _err("no .sys files found in %s" % (directory or "the driver store"))
+        return 1
+
+    _out(drivers.report(found, services, verbose=verbose))
+    return 0
+
+
 # ------------------------------------------------------------------ entry
 COMMANDS = {
     "api": cmd_api,
@@ -522,6 +581,7 @@ COMMANDS = {
     "run": cmd_run,
     "header": cmd_header,
     "image": cmd_image,
+    "drivers": cmd_drivers,
 }
 
 

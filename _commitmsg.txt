@@ -1,39 +1,37 @@
-feat: a bootable FAT32 image builder, and a terminal runner for the game
+feat: a kernel driver analyser, and what it says about this machine
 
-Two things here: something that gets an application onto a real machine, and
-something that lets you play it without one.
+The starting point was an anti-cheat product and a wish to do something with
+it. The honest answer turned out to be "not the thing you were thinking of":
+ACE is a Windows kernel driver, and this project's emulator has no ntoskrnl, so
+loading it is not a hard problem to solve -- it is not the same problem.
 
-fat32.py builds a bootable disk image in pure Python. "Copy the .efi to the
-stick" is not what makes a machine boot it -- the firmware wants FAT32 with a
-valid BPB and a file at \EFI\BOOT\BOOTX64.EFI whose cluster chain it can follow.
-mkfs.vfat does not exist in this environment, so this does it from the
-specification instead.
+What is possible is reading it. emuefi/drivers.py parses every .sys on a system
+and joins the file to the service database, because the two facts that matter
+most about a driver live in different places: what its sections look like (in
+the file) and when it loads (in the registry).
 
-tests/fat32_reader.py is a second, independent reader written from the same
-spec rather than by inverting the writer. That distinction is the point: a
-reader sharing the writer's assumptions agrees with it by construction. It
-caught two real bugs -- a nested file whose directory entry was perfect and
-whose clusters were never written (right length, all zeroes, and nothing
-complains), and long-name fragments written in the wrong order.
+Finding the signal took three passes, and the two that failed are the point:
 
-play_snake.py runs the game in a terminal. Each frame builds a PE image, runs it
-on the emulator, and prints what the guest drew, so the picture comes out of a
-program that executed with no operating system under it, at about 65 fps. Keys
-are read with msvcrt and handed to the guest as the EFI_INPUT_KEY it expects;
-arrow keys arrive as scan codes 1 to 4, the same as real firmware.
+  * flagging writable+executable sections found 11 drivers on a stock machine.
+    All 11 were Microsoft storage miniports, because the Windows Driver Kit
+    makes INIT exactly that in every driver it builds. INIT is now exempt.
+  * flagging any writable section that grew at runtime found more of the same;
+    the ratio had to go to 32x before it meant anything.
+  * only then did the actual shape appear: a 7.6 MB section named .tvm0 that no
+    compiler produces.
 
-Three bugs found by using it:
+A detection rule is only worth having if it stays quiet on a normal machine.
+That is what the fixture tests in tests/test_drivers.py encode -- they build
+synthetic PE files with the shapes the analyser watches for, so the rules are
+held in place by something other than whether this one system happens to have
+an anti-cheat product installed.
 
-  * the renderer diffed against the previous board while each frame was a fresh
-    emulator, so the diff was painted onto a blank console; by turn 40 the
-    border was gone and only the snake remained
-  * the input loop was "while time.time() < deadline", and since a frame costs
-    about 15 ms a small speed put the deadline in the past: no key was ever
-    read, and the game ran to the turn ceiling reporting that as its reason
-  * the launcher had LF line endings and non-ASCII text in a REM line. cmd.exe
-    mis-parses both: the first hangs silently, the second swallows the next
-    command. It is now pure ASCII with CRLF, and says why.
+docs/13-ace-notes.md records the result: 12 ACE drivers, of which ACE-BOOT is
+SYSTEM_START in the System Reserved group and the other 11 are DEMAND_START;
+ACE-ADVT and ACE-BASE carry 7.6 MB and 2.9 MB .tvm0 sections with a writable
+.data that expands from 8 KB to 2.7 MB at load. The note is explicit that this
+describes a shape shared by security software and malware alike, and that
+ace-boot.dat and the boot logs are encrypted, so static analysis ends there by
+design rather than by the tool being too weak.
 
-play-snake.cmd is the double-clickable launcher. Non-interactive runs (a pipe,
-CI) get a scripted demo and a line saying so, rather than blocking on a
-keyboard that cannot produce a key.
+311 tests.
