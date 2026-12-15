@@ -289,7 +289,7 @@ def _link_then_convert(compiler, source_path, output_path, workdir,
     script = workdir / "uefi.ld"
     script.write_text(LINKER_SCRIPT, encoding="utf-8")
     command = [compiler, *COMPILE_FLAGS, *LINK_FLAGS_ELF,
-               "-Wl,-T,%s" % script, *extra_flags,
+               "-T", str(script), *extra_flags,
                "-o", str(elf), str(source_path)]
     _run_or_raise(command, workdir, elf)
 
@@ -389,8 +389,10 @@ def _check_image(path):
     # is small, and an image that reports more than 64 MiB is a broken link
     # rather than a large program.
     if pe.size_of_image > MAX_IMAGE_SIZE:
+        low = min((s.vaddr for s in pe.sections), default=0)
         raise BuildError(
-            "the linked image claims to be %.1f MiB; a UEFI application that "
-            "size is a broken link (the sections were placed at addresses the "
-            "image base cannot cover)"
-            % (pe.size_of_image / (1024 * 1024)))
+            "the linked image claims to be %.1f MiB (first section at RVA "
+            "0x%x); a UEFI application that size is a broken link. objcopy "
+            "takes SizeOfImage from the span of the sections it is given, so "
+            "the link script did not pin the first section near 0x1000."
+            % (pe.size_of_image / (1024 * 1024), low))
