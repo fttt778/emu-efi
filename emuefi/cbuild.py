@@ -300,13 +300,18 @@ def _link_then_convert(compiler, source_path, output_path, workdir,
             "binutils, or use a mingw toolchain."
             % os.path.basename(compiler))
 
-    # An ELF link, so the addresses are relative to zero: the section at VMA
-    # 0x1000 becomes RVA 0x1000 once objcopy sets the image base.
+    # The ELF's sections must already sit at ``IMAGE_BASE + 0x1000``, not at
+    # 0x1000. ``objcopy -O pei-x86-64 --image-base X`` computes each section's
+    # RVA as ``p_vaddr - X``; linking at 0x1000 with a base of 0x100000
+    # therefore produces an RVA of ``0x1000 - 0x100000``, which wraps to
+    # 0xfff01000 -- an image that declares 4095 MiB and whose entry point is
+    # nowhere near its own code. The image still *builds*, and every test of
+    # its contents passes; only the declared size gives it away.
     elf = output_path.with_suffix(".elf")
-    script = workdir / "uefi.ld"
-    script.write_text(linker_script(0), encoding="utf-8")
+    script = (workdir / "uefi.ld").resolve()
+    script.write_text(linker_script(IMAGE_BASE), encoding="utf-8")
     command = [compiler, *COMPILE_FLAGS, *LINK_FLAGS_ELF,
-               "-Wl,-T," + script.name, *extra_flags,
+               "-T", str(script), *extra_flags,
                "-o", str(elf), str(source_path)]
     _run_or_raise(command, workdir, elf)
 
