@@ -46,6 +46,8 @@ commands:
   inspect IMAGE          describe a PE/COFF EFI application
   disasm BYTES           disassemble hex or an @file, naming UEFI calls
   build SRC.asm OUT.efi  assemble source into an EFI application
+        build SRC.c OUT.efi --cc    compile C against the generated header
+        --compiler NAME             pick a specific C compiler
   run IMAGE              execute an application against virtual firmware
   header                 print a C header generated from the catalogue
   image EFI OUT.img      wrap an EFI application in a bootable FAT32 disk image
@@ -329,8 +331,51 @@ def cmd_disasm(args):
 
 
 # ---------------------------------------------------------- build command
+# ------------------------------------------------------- build with a compiler
+def _build_with_cc(args):
+    """``uefi build app.c app.efi --cc`` -- compile C against the header."""
+    from . import cbuild
+
+    rest = []
+    compiler = None
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == "--cc":
+            index += 1
+        elif item == "--compiler" and index + 1 < len(args):
+            compiler = args[index + 1]
+            index += 2
+        elif item.startswith("--"):
+            index += 1
+        else:
+            rest.append(item)
+            index += 1
+
+    if len(rest) != 2:
+        _err("build --cc needs source and output:  "
+             "uefi build app.c app.efi --cc")
+        return 2
+    source_path, output_path = rest
+    try:
+        cbuild.build(source_path, output_path, compiler=compiler)
+    except cbuild.BuildError as exc:
+        _err("%s" % exc)
+        return 1
+
+    size = os.path.getsize(output_path)
+    if "--json" in args:
+        return _json({"output": output_path, "bytes": size,
+                      "compiler": cbuild.find_compiler(compiler)})
+    _out("wrote %s (%d bytes)" % (output_path, size))
+    return 0
+
+
 def cmd_build(args):
     from . import pebuild
+
+    if "--cc" in args:
+        return _build_with_cc(args)
 
     rest = [a for a in args if not a.startswith("--")]
     if len(rest) != 2:

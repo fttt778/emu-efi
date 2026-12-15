@@ -28,11 +28,15 @@ were each checked against a passing test.
   asked to be.
 * Check the catalogue against the EDK2 headers (`tests/speccheck.py`), which
   computes layouts from the C declarations instead of trusting `api.py`.
+* Build a UEFI application from C: `uefi build app.c app.efi --cc` compiles
+  against the generated header with a real compiler and links a PE32+ subsystem
+  10 image. `emuefi.cbuild` documents the flags and why each is required.
 
 **Cannot:**
 
-* Compile C. There is no `clang`/`gcc`/`cl` here. If the task needs C, say so;
-  do not silently produce Python that pretends to be C.
+* Compile C without a compiler. There is no compiler bundled: `--cc` needs one
+  on PATH, in `EMUEFI_CC`, or installed by `tools/fetch_cc.py`. If none is
+  available, say so; do not silently produce Python that pretends to be C.
 * Model hardware. No real disk, no real network wire, no USB, no PCI
   enumeration beyond what a device path node names.
 * Model Secure Boot, TPM, or capsule updates. Those runtime services return
@@ -57,6 +61,7 @@ python -m emuefi disasm 4889d0488b4040ff5008c3
 python -m emuefi inspect some.efi
 python -m emuefi run examples/hello.asm
 python -m emuefi run C:/Windows/Boot/EFI/bootmgfw.efi --firmware
+python -m emuefi build app.c app.efi --cc
 python -m emuefi header > uefi.h
 
 # 2. Python API. Same objects the CLI uses.

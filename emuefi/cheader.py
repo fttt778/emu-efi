@@ -48,6 +48,21 @@ TYPE_MAP = {
     "EFI_VIRTUAL_ADDRESS": "EFI_VIRTUAL_ADDRESS",
 }
 
+#: Structs the preamble declares by hand, each of which must carry a tag.
+#:
+#: ``_c_type`` spells a reference to any name in the tag set as
+#: ``struct _Name``, which is the only spelling that works for the pair of
+#: structs that refer to each other. A hand-written declaration in the preamble
+#: that leaves its tag off therefore produces a reference to a type nobody
+#: defines -- gcc accepts it as an incomplete type with a warning, and pycparser
+#: reports nothing at all. Both of those shipped.
+#:
+#: tests/test_cheader_cc.py compiles the header and fails on any warning that
+#: mentions an incomplete type, so the rule is enforced rather than remembered.
+TAGGED_BY_HAND = frozenset((
+    "EFI_GUID", "EFI_INPUT_KEY", "EFI_TABLE_HEADER",
+))
+
 #: Width in bytes of every type the catalogue uses.
 #:
 #: Needed because padding has to be computed from what each field actually
@@ -126,7 +141,18 @@ typedef void     VOID;
 #define OUT
 #define OPTIONAL
 
-typedef struct {
+/* The services tables embed this by value and it is clearer defined once, up
+ * front, than generated in the middle of the dependency list. It carries a tag
+ * because EFI_SYSTEM_TABLE refers to it as ``struct _EFI_TABLE_HEADER``. */
+typedef struct _EFI_TABLE_HEADER {
+  UINT64 Signature;
+  UINT32 Revision;
+  UINT32 HeaderSize;
+  UINT32 CRC32;
+  UINT32 Reserved;
+} EFI_TABLE_HEADER;
+
+typedef struct _EFI_GUID {
   UINT32 Data1;
   UINT16 Data2;
   UINT16 Data3;
@@ -134,8 +160,14 @@ typedef struct {
 } EFI_GUID;
 
 /* Returned by ConIn->ReadKeyStroke. ScanCode 0 means a Unicode character is
- * in UnicodeChar; non-zero means a special key and UnicodeChar is 0. */
-typedef struct {
+ * in UnicodeChar; non-zero means a special key and UnicodeChar is 0.
+ *
+ * It carries a tag because a method signature refers to it as
+ * ``struct _EFI_INPUT_KEY *``. Without the tag the member function pointer is
+ * declared with a pointer to a type nobody ever defines, which gcc accepts but
+ * warns about -- and a warning in a generated header is a defect in the
+ * generator, not something to switch off. */
+typedef struct _EFI_INPUT_KEY {
   UINT16 ScanCode;
   CHAR16 UnicodeChar;
 } EFI_INPUT_KEY;
@@ -506,6 +538,35 @@ def _emit_method_table(entries, lines, protocol_names, typedef_name,
     lines.append("")
 
 
+def _check_preamble_tags(tag_names):
+    """Assert every preamble struct that gets referenced has a tag.
+
+    A self-check at generation time, because the failure it prevents is
+    silent: an untagged struct that something refers to as ``struct _Name``
+    produces a header that gcc accepts with only a warning. Nothing here can
+    see a warning, so the mismatch has to be caught before the file is written.
+
+    Two conditions, both necessary:
+
+    * every name the generator would spell ``struct _Name`` is declared with a
+      tag in the preamble, or is emitted by ``_emit_struct`` which always adds
+      one;
+    * no preamble declaration leaves a tag off a name in the tag set.
+    """
+    for name in TAGGED_BY_HAND:
+        declared = "typedef struct _%s {" % name
+        if declared not in PREAMBLE:
+            raise AssertionError(
+                "the preamble declares %s without a tag, but it is in the tag "
+                "set and will be referred to as 'struct _%s'; a reference to "
+                "an undeclared tag is an incomplete type" % (name, name))
+        if name not in tag_names:
+            raise AssertionError(
+                "%s is tagged in the preamble but missing from the tag set, "
+                "so references to it would be spelled by typedef name before "
+                "the typedef exists" % name)
+
+
 def generate():
     """The whole header, as text."""
 
@@ -518,6 +579,8 @@ def generate():
     protocol_names |= set(api.STRUCTS)
     protocol_names |= {"EFI_BOOT_SERVICES", "EFI_RUNTIME_SERVICES",
                        "EFI_SYSTEM_TABLE"}
+    protocol_names |= TAGGED_BY_HAND
+    _check_preamble_tags(protocol_names)
 
     lines.append("/* ----------------------------------------------------------")
     lines.append(" * Structures")
@@ -554,18 +617,6 @@ def generate():
         "EFI_RUNTIME_SERVICES",
         "EFI_SYSTEM_TABLE",
     ]
-
-    # EFI_TABLE_HEADER is written by hand in PREAMBLE: the services tables
-    # embed it by value and it is clearer defined once, up front, than
-    # generated in the middle of the dependency list.
-    lines.append("typedef struct {")
-    lines.append("  UINT64 Signature;")
-    lines.append("  UINT32 Revision;")
-    lines.append("  UINT32 HeaderSize;")
-    lines.append("  UINT32 CRC32;")
-    lines.append("  UINT32 Reserved;")
-    lines.append("} EFI_TABLE_HEADER;")
-    lines.append("")
 
     for name in order:
         if name in ("EFI_BOOT_SERVICES", "EFI_RUNTIME_SERVICES"):

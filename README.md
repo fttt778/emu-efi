@@ -77,6 +77,39 @@ emulator could not, all of the same shape: a field the fake firmware filled in
 was zero, or an argument it accepted was ignored. `docs/14-real-binaries.md`
 has the list and why each one mattered.
 
+## Writing it in C
+
+The generated header is not decoration: it compiles, and it is checked by a
+real compiler rather than only by a parser.
+
+```bash
+python -m emuefi build app.c app.efi --cc   # writes uefi.h if absent
+python -m emuefi run app.efi
+```
+
+```c
+#include "uefi.h"
+
+EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
+{
+    static CHAR16 msg[] = L"hello from C\r\n";
+    (void)image;
+    st->ConOut->OutputString(st->ConOut, msg);
+    return 0;
+}
+```
+
+No compiler on the machine? `python tools/fetch_cc.py` fetches a portable gcc,
+verifies its SHA-256 against the published release asset, and unpacks it beside
+the repository. No installer, no PATH change.
+
+The header is verified three ways: gcc compiles it with `-Wall -Wextra -Werror`;
+`sizeof`/`offsetof` are compared field by field against the catalogue; and a
+program built from it is run against the emulator and asserted to draw where it
+asked to draw. `docs/15-header-under-a-compiler.md` explains what that caught
+which a parser could not -- a member of incomplete type, in the first member of
+the system table, that pycparser reported as fine and no consumer could use.
+
 ## The toolkit
 
 The emulator is one part. The `uefi` command exposes the rest, and it works
@@ -272,9 +305,10 @@ pip install -e .[build,test]
 pytest
 ```
 
-396 tests, about 7 seconds, no firmware images and no external binaries. The
-real-binary tests skip themselves when the host has none, so a clean Linux CI
-runner still runs 370 of them.
+435 tests, about 8 seconds, no firmware images. Two groups are conditional and
+say so when they skip: the real-binary tests need EFI binaries on the host, and
+the C-header tests need a compiler. On a bare Linux CI runner both are present,
+so the full set runs.
 
 One environment note that costs an afternoon if you hit it: Unicorn probes
 memory by triggering and catching access violations, and on Windows

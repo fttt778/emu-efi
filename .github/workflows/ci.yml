@@ -52,6 +52,28 @@ jobs:
           python -m emuefi api runtime
           python -m emuefi header > /dev/null
 
+      - name: Build a program from C
+        shell: bash
+        run: |
+          # Both runners carry gcc, so this exercises the real path rather
+          # than the skip. It is separate from the test step on purpose: if
+          # the compiler goes missing, the tests above skip quietly and this
+          # step is what says so out loud.
+          python tools/fetch_cc.py --check
+          printf '%s\n' \
+            '#include <stdint.h>' \
+            '#include "uefi.h"' \
+            'EFI_STATUS EFIAPI efi_main(EFI_HANDLE i, EFI_SYSTEM_TABLE *s)' \
+            '{' \
+            '    static CHAR16 m[] = L"ci from C\r\n";' \
+            '    (void)i;' \
+            '    s->ConOut->OutputString(s->ConOut, m);' \
+            '    return 0;' \
+            '}' > "$RUNNER_TEMP/demo.c"
+          python -m emuefi build "$RUNNER_TEMP/demo.c" "$RUNNER_TEMP/demo.efi" --cc
+          python -m emuefi run "$RUNNER_TEMP/demo.efi" | tee "$RUNNER_TEMP/out.txt"
+          grep -q "ci from C" "$RUNNER_TEMP/out.txt"
+
       - name: Examples
         run: |
           python examples/hello.py

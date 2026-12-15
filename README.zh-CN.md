@@ -52,6 +52,53 @@ assert emu.screen == "loaded\r\n"
 不追求时序保真。QEMU 下的 OVMF 测的是**固件**；`emuefi` 测的是**你的应用
 发出的协议调用序列**。两者回答不同的问题，而 CI 里要的是快的那一个。
 
+## 真实二进制
+
+本项目自己没有构建的镜像，比任何针对它的测试都更能检验假固件——因为它由别
+人按真规范编译，完全不在乎这个项目相信什么。
+
+```bash
+python -m emuefi run /path/to/bootmgfw.efi --firmware
+```
+
+`--firmware` 会把镜像放到它自己声明的基址，并应用基址重定位。不加它则沿用
+紧凑布局，也就是 `uefi build` 生成的镜像所期望的那个。
+
+测试套件会运行本机 Windows 上找到的七个真实 EFI 二进制（找不到就跳过）。它
+们找出了 330 个测试都抓不到的接口缺陷，全都是同一种形状：**假固件填进去的
+字段是 0，或者收下的参数被忽略**。清单与每一条的影响见
+`docs/14-real-binaries.md`。
+
+## 用 C 写程序
+
+生成的头文件不是装饰品：它能编译，而且是被**真编译器**检查的，不只是被解析器。
+
+```bash
+python -m emuefi build app.c app.efi --cc   # uefi.h 不存在时会自动写
+python -m emuefi run app.efi
+```
+
+```c
+#include "uefi.h"
+
+EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
+{
+    static CHAR16 msg[] = L"hello from C\r\n";
+    (void)image;
+    st->ConOut->OutputString(st->ConOut, msg);
+    return 0;
+}
+```
+
+机器上没有编译器？`python tools/fetch_cc.py` 会下载一个便携版 gcc，核对
+GitHub 公布的 SHA-256 后解压到仓库旁边。不装东西，不改 PATH。
+
+头文件被三重验证：gcc 以 `-Wall -Wextra -Werror` 编译它；`sizeof`/`offsetof`
+逐字段与目录比对；再拿一个用它编译出来的程序跑假固件，断言它画在了自己要求
+的位置上。`docs/15-header-under-a-compiler.md` 记录了这条检查抓到了什么解析
+器抓不到的东西——系统表的第一个成员是个不完整类型，pycparser 认为没问题，而
+任何消费者都用不了。
+
 ## 已建模的部分
 
 按 UEFI 2.10 的布局实现，所以字段偏移和状态码与规范一致，而不是近似值。
@@ -133,11 +180,22 @@ python examples/wrong_slot.py  # 这个工具存在的理由：状态码对、�
 ## 测试
 
 ```
-pip install -e .[build,test]
+pip install -e .[all]
 pytest
 ```
 
-109 个测试，不需要固件镜像，也不需要外部二进制。
+435 个测试，约 8 秒，不需要固件镜像。两组是有条件的，跳过时会说明原因：真实
+二进制测试需要本机有 EFI 文件，C 头文件测试需要编译器。裸的 Linux CI runner
+两者都有，所以整套会跑满。
+
+编译器自检：
+
+```bash
+python tools/fetch_cc.py --check   # 报告有没有编译器、C 检查会不会被跳过
+```
+
+没有编译器时 C 相关测试会跳过，其余照跑——但那种绿灯不代表头文件被编译器验
+证过。`--check` 就是用来把这两种状态区分开的。
 
 一条会浪费一下午的环境笔记：Unicorn 靠触发并捕获访问违例来探测内存，而在
 Windows 上 `faulthandler` 安装的**向量化**异常处理器会抢在 Unicorn 之前运行，
