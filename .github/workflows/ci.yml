@@ -25,14 +25,27 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[build,test]"
+          # `all` rather than `build,test`: the suite exercises `uefi disasm`
+          # (needs capstone) and parses the generated header with pycparser.
+          # Installing only build,test leaves those imports missing, and
+          # pytest.importorskip then silently skips the tests rather than
+          # failing -- a green run that tested less than it claims.
+          python -m pip install -e ".[all]"
 
       - name: Test
         run: python -m pytest -q
 
+      - name: CLI smoke
+        shell: bash
+        run: |
+          python -m emuefi api tables
+          python -m emuefi api runtime
+          python -m emuefi header > /dev/null
+
       - name: Examples
         run: |
           python examples/hello.py
+          python examples/getvar.py
           python examples/readfile.py
           python examples/writefile.py
 
