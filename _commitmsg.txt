@@ -1,0 +1,39 @@
+feat: a bootable FAT32 image builder, and a terminal runner for the game
+
+Two things here: something that gets an application onto a real machine, and
+something that lets you play it without one.
+
+fat32.py builds a bootable disk image in pure Python. "Copy the .efi to the
+stick" is not what makes a machine boot it -- the firmware wants FAT32 with a
+valid BPB and a file at \EFI\BOOT\BOOTX64.EFI whose cluster chain it can follow.
+mkfs.vfat does not exist in this environment, so this does it from the
+specification instead.
+
+tests/fat32_reader.py is a second, independent reader written from the same
+spec rather than by inverting the writer. That distinction is the point: a
+reader sharing the writer's assumptions agrees with it by construction. It
+caught two real bugs -- a nested file whose directory entry was perfect and
+whose clusters were never written (right length, all zeroes, and nothing
+complains), and long-name fragments written in the wrong order.
+
+play_snake.py runs the game in a terminal. Each frame builds a PE image, runs it
+on the emulator, and prints what the guest drew, so the picture comes out of a
+program that executed with no operating system under it, at about 65 fps. Keys
+are read with msvcrt and handed to the guest as the EFI_INPUT_KEY it expects;
+arrow keys arrive as scan codes 1 to 4, the same as real firmware.
+
+Three bugs found by using it:
+
+  * the renderer diffed against the previous board while each frame was a fresh
+    emulator, so the diff was painted onto a blank console; by turn 40 the
+    border was gone and only the snake remained
+  * the input loop was "while time.time() < deadline", and since a frame costs
+    about 15 ms a small speed put the deadline in the past: no key was ever
+    read, and the game ran to the turn ceiling reporting that as its reason
+  * the launcher had LF line endings and non-ASCII text in a REM line. cmd.exe
+    mis-parses both: the first hangs silently, the second swallows the next
+    command. It is now pure ASCII with CRLF, and says why.
+
+play-snake.cmd is the double-clickable launcher. Non-interactive runs (a pipe,
+CI) get a scripted demo and a line saying so, rather than blocking on a
+keyboard that cannot produce a key.

@@ -48,6 +48,8 @@ commands:
   build SRC.asm OUT.efi  assemble source into an EFI application
   run IMAGE              execute an application against virtual firmware
   header                 print a C header generated from the catalogue
+  image EFI OUT.img      wrap an EFI application in a bootable FAT32 disk image
+         image EFI OUT.img --label NAME
 
 options for every command:
   --json                 machine-readable output
@@ -428,6 +430,89 @@ def cmd_header(args):
     return 0
 
 
+# ----------------------------------------------------------- image command
+def cmd_image(args):
+    """Wrap an EFI application in a bootable FAT32 image.
+
+    This is the step between an .efi file and a stick a machine will actually
+    start: the firmware does not look for a file on an arbitrary filesystem, it
+    looks for FAT32 with the right BPB and a file at \\EFI\\BOOT\\BOOTX64.EFI.
+    """
+    from . import fat32
+
+    # --label takes its value as the next argument, so that argument is not a
+    # positional. Filtering only on "--" would treat "SNAKE" as the output path.
+    rest = []
+    skip_next = False
+    label = "EMUEFI"
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--label":
+            skip_next = True
+            continue
+        if arg.startswith("--label="):
+            label = arg.split("=", 1)[1][:11]
+            continue
+        if arg.startswith("--"):
+            continue
+        rest.append(arg)
+
+    # A bare "--label VALUE" form: find it in the raw args.
+    if "--label" in args:
+        index = args.index("--label")
+        if index + 1 < len(args):
+            label = args[index + 1][:11]
+
+    if len(rest) != 2:
+        _err("image needs an input and an output: uefi image app.efi disk.img")
+        return 2
+    source_path, output_path = rest
+
+    try:
+        with open(source_path, "rb") as handle:
+            payload = handle.read()
+    except OSError as exc:
+        _err("cannot read %s: %s" % (source_path, exc))
+        return 1
+
+    if payload[:2] != b"MZ":
+        _err("%s does not look like a PE image (no MZ header)" % source_path)
+        return 1
+
+    entries = fat32.bootx64(payload)
+    image = fat32.build(entries, label=label)
+
+    try:
+        parent = os.path.dirname(os.path.abspath(output_path))
+        os.makedirs(parent, exist_ok=True)
+        with open(output_path, "wb") as handle:
+            handle.write(image)
+    except OSError as exc:
+        _err("cannot write %s: %s" % (output_path, exc))
+        return 1
+
+    if "--json" in args:
+        return _json({
+            "output": output_path,
+            "bytes": len(image),
+            "label": label,
+            "entries": [{"path": e.path, "size": len(e.data)} for e in entries],
+        })
+
+    _out("wrote %s (%.1f MB, label %s)" % (output_path, len(image) / 1048576,
+                                           label))
+    _out()
+    _out(fat32.describe(entries))
+    _out()
+    _out("Write it to a removable disk with:")
+    _out("  - Rufus: select the image, choose 'DD image' mode")
+    _out("  - or:    dd if=%s of=\\\\.\\PHYSICALDRIVE<n> bs=1M"
+         % os.path.basename(output_path))
+    return 0
+
+
 # ------------------------------------------------------------------ entry
 COMMANDS = {
     "api": cmd_api,
@@ -436,6 +521,7 @@ COMMANDS = {
     "build": cmd_build,
     "run": cmd_run,
     "header": cmd_header,
+    "image": cmd_image,
 }
 
 
