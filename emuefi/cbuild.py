@@ -58,22 +58,37 @@ LINK_FLAGS_MINGW = (
     "-Wl,--file-alignment,0x200",
 )
 
-#: Linker script for the ELF route.
-#:
-#: The image must have its lowest section at exactly 0x1000, because
-#: ``objcopy`` derives ``SizeOfImage`` from the span of the sections it is
-#: given and the PE header assumes the base covers all of them. Letting the
-#: default script place ``.text`` wherever it likes produced an image whose
-#: declared size was the whole address space -- 4095 MiB on the CI runner --
-#: because the sections started at a high address while the ELF's base was 0.
-#:
-#: Fixed addresses, no ``.interp``, no dynamic section: this is a freestanding
-#: image, not a hosted program.
-LINKER_SCRIPT = """\
+#: ``IMAGE_BASE`` the PE header states, and the base the emulator's default
+#: layout maps the image at.
+IMAGE_BASE = 0x100000
+
+
+def linker_script(base, output_format="elf64-x86-64"):
+    """A link script that places the image the way a PE header expects.
+
+    The first section goes at ``base + 0x1000`` -- an RVA of 0x1000, which is
+    what ``SizeOfHeaders`` rounded to section alignment gives -- and each
+    subsequent section starts on a page so the resulting PE has clean,
+    page-aligned sections.
+
+    Two details cost real time to find:
+
+    * The addresses are **absolute**, not offsets from the base. A
+      ``pei-x86-64`` script runs with the base already in force, so ``. =
+      0x1000`` asks for a section *below* a 0x100000 base: ld prints "section
+      below image base" for every section and the image's declared size becomes
+      the whole address space.
+    * ``OUTPUT_FORMAT`` has to be stated when the script is given with ``-T``,
+      otherwise the default format and the default layout are both kept and the
+      ``. =`` assignment is quietly overridden.
+    """
+    return """\
+OUTPUT_FORMAT(%(fmt)s)
+OUTPUT_ARCH(i386:x86-64)
 ENTRY(efi_main)
 SECTIONS
 {
-  . = 0x1000;
+  . = %(start)#x;
   .text : { *(.text) *(.text.*) }
   . = ALIGN(0x1000);
   .rdata : { *(.rdata) *(.rdata.*) *(.rodata) *(.rodata.*) }
@@ -85,7 +100,7 @@ SECTIONS
   .xdata : { *(.xdata) *(.xdata.*) }
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
-"""
+""" % {"fmt": output_format, "start": base + 0x1000}
 
 #: Link flags for the ELF route. Only flags every ``ld`` understands.
 LINK_FLAGS_ELF = (
@@ -285,19 +300,23 @@ def _link_then_convert(compiler, source_path, output_path, workdir,
             "binutils, or use a mingw toolchain."
             % os.path.basename(compiler))
 
+    # An ELF link, so the addresses are relative to zero: the section at VMA
+    # 0x1000 becomes RVA 0x1000 once objcopy sets the image base.
     elf = output_path.with_suffix(".elf")
     script = workdir / "uefi.ld"
-    script.write_text(LINKER_SCRIPT, encoding="utf-8")
+    script.write_text(linker_script(0), encoding="utf-8")
     command = [compiler, *COMPILE_FLAGS, *LINK_FLAGS_ELF,
-               "-T", str(script), *extra_flags,
+               "-Wl,-T," + script.name, *extra_flags,
                "-o", str(elf), str(source_path)]
     _run_or_raise(command, workdir, elf)
 
     convert = [objcopy, "-O", "pei-x86-64", "--subsystem", "10",
-               "--image-base", "0x100000", str(elf), str(output_path)]
+               "--image-base", "%#x" % IMAGE_BASE, str(elf), str(output_path)]
     converted = _run(convert, workdir)
     with contextlib.suppress(OSError):
         elf.unlink()
+    with contextlib.suppress(OSError):
+        script.unlink()
     if converted.returncode != 0:
         raise BuildError("objcopy failed (%d):\n%s"
                          % (converted.returncode,
