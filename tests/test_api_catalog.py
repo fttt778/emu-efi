@@ -330,10 +330,53 @@ def test_text_output_interface_matches_the_firmware(emu):
     """ConOut slots, per the catalogue, must be distinct and non-null."""
     pointers = {}
     for method in api.interface_of("EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL"):
+        if not isinstance(method, api.Method):
+            continue
         ptr = emu.read_u64(emu.conout + method.offset)
         assert ptr != 0, "%s has no handler" % method.name
         pointers[method.offset] = ptr
     assert len(set(pointers.values())) == len(pointers), "shared shim slot"
+
+
+def test_text_output_mode_pointer_is_present_and_sane(emu):
+    """ConOut->Mode at 0x48, past the nine methods.
+
+    This was missing entirely, with two consequences: a guest reading
+    ConOut->Mode->Mode dereferenced null, and QueryMode only accepted mode 0
+    while Mode reported 1 -- so asking about the current mode failed.
+    """
+    offset = {f.name: f.offset for f in
+              api.interface_of("EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL")
+              if isinstance(f, api.Field)}["Mode"]
+    assert offset == 0x48
+
+    mode_p = emu.read_u64(emu.conout + offset)
+    assert mode_p != 0, "ConOut->Mode must point at a mode struct"
+
+    fields = {f.name: f.offset
+              for f in api.struct_for("EFI_SIMPLE_TEXT_OUTPUT_MODE").fields}
+    current = emu.read_u32(mode_p + fields["Mode"])
+    assert current in (0, 1)
+    assert emu.read_u32(mode_p + fields["MaxMode"]) >= current
+    assert emu.read_u32(mode_p + fields["CursorVisible"]) == 1
+
+
+def test_query_mode_accepts_every_mode_it_advertises(emu):
+    """QueryMode must answer for any mode MaxMode says exists.
+
+    Otherwise the firmware advertises a mode it then refuses to describe, and
+    a guest that asks about the mode it is currently in gets EFI_UNSUPPORTED.
+    """
+    mode_p = emu.read_u64(emu.conout + 0x48)
+    max_mode = emu.read_u32(mode_p)
+    for number in range(max_mode + 1):
+        cols = emu.alloc(8)
+        rows = emu.alloc(8)
+        status = emu._call_rt(emu.h_conout_query_mode, emu.conout, number,
+                              cols, rows)
+        assert status == C.EFI_SUCCESS, "QueryMode(%d) refused" % number
+        assert emu.read_u64(cols) > 0
+        assert emu.read_u64(rows) > 0
 
 
 def test_simple_network_interface_matches_the_firmware(emu):

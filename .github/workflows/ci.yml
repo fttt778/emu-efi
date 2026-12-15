@@ -56,6 +56,7 @@ jobs:
         run: |
           python examples/hello.py
           python examples/getvar.py
+          python examples/sysinfo.py
           python examples/readfile.py
           python examples/writefile.py
 

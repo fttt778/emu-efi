@@ -212,4 +212,4 @@ Run the whole suite before reporting success:
 python -m pytest
 ```
 
-218 tests, about 3 seconds. If it is not green, the task is not done.
+220 tests, about 3 seconds. If it is not green, the task is not done.

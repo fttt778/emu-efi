@@ -179,8 +179,34 @@ python examples/hello.py       # minimal: one ConOut call
 python examples/readfile.py    # locate -> open volume -> open -> read -> close
 python examples/writefile.py   # fail-safe write: write temp, flush, rename
 python examples/getvar.py      # RuntimeServices->GetVariable, present and absent
+python examples/sysinfo.py     # a real program: firmware vendor, console, clock
 python examples/wrong_slot.py  # the bug this exists for: right status, blank screen
 ```
+
+`sysinfo` is the one to read first if you want to see what the emulator is for
+as a development tool rather than a test harness. It is a normal UEFI
+application -- about 150 lines of x86-64 that a firmware would load off a disk
+-- and it prints what the machine reports about itself:
+
+```
+UEFI system information
+------------------------
+vendor   : emuefi
+revision : 1.0
+mode     : 1
+console  : 80 x 25
+
+clock    : 2026-01-01 00:00:00
+```
+
+Every value comes from a protocol at run time. Writing it found three defects
+in the fake firmware that no behavioural test had touched:
+
+* `ConOut->Mode` (offset 0x48, past the nine methods) did not exist, so a guest
+  reading the current mode dereferenced null.
+* `QueryMode` only accepted mode 0 while `Mode` reported 1, so asking about the
+  mode you were in returned `EFI_UNSUPPORTED`.
+* The `Mode` struct's fields are `INT32`, and nothing had ever written them.
 
 Each prints the call trace and exits non-zero if the expectation fails, so they
 double as smoke tests.
@@ -192,7 +218,7 @@ pip install -e .[build,test]
 pytest
 ```
 
-218 tests, about 3 seconds, no firmware images and no external binaries.
+220 tests, about 3 seconds, no firmware images and no external binaries.
 
 One environment note that costs an afternoon if you hit it: Unicorn probes
 memory by triggering and catching access violations, and on Windows

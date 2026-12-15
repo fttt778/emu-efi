@@ -484,6 +484,24 @@ class Emulator:
         set_cursor = self._shim("ConOut.SetCursorPosition",
                                 lambda uc: C.EFI_SUCCESS)
 
+        # Nine function pointers occupy 0x00..0x40. EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL
+        # then has a tenth member, ``Mode``, a pointer to
+        # EFI_SIMPLE_TEXT_OUTPUT_MODE at 0x48. It is data, not a method, which is
+        # why it is easy to miss -- and its absence is not harmless: a guest that
+        # reads ConOut->Mode->Mode to learn the current mode dereferences 0 and
+        # dies, exactly the way examples/sysinfo.asm did before this was added.
+        # EFI_SIMPLE_TEXT_OUTPUT_MODE is INT32 fields, not pointers, so it is
+        # filled with write_u32 rather than through _table. The trailing 3 bytes
+        # of padding are left zero.
+        mode = self.alloc(0x18)
+        self.write_u32(mode + 0x00, 1)      # MaxMode
+        self.write_u32(mode + 0x04, 1)      # Mode
+        self.write_u32(mode + 0x08, 0x07)   # Attribute: light grey on black
+        self.write_u32(mode + 0x0C, 0)      # CursorColumn
+        self.write_u32(mode + 0x10, 0)      # CursorRow
+        self.write_u32(mode + 0x14, 1)      # CursorVisible
+        self.conout_mode = mode
+
         self.conout = self._table({
             0x00: reset,
             0x08: output,
@@ -494,7 +512,8 @@ class Emulator:
             0x30: clear,
             0x38: set_cursor,
             0x40: self._shim("ConOut.EnableCursor", lambda uc: C.EFI_SUCCESS),
-        }, size=0x48)
+            0x48: self.conout_mode,      # Mode (a pointer, not a method)
+        }, size=0x50)
 
         self.conin = self._table({
             0x00: self._shim("ConIn.Reset", lambda uc: C.EFI_SUCCESS),
@@ -961,7 +980,12 @@ class Emulator:
         mode = self._arg(uc, 2)
         cols_p = self._arg(uc, 3)
         rows_p = self._arg(uc, 4)
-        if mode != 0:
+        # Modes 0 and 1 both exist on a real text console and both are 80x25:
+        # 0 is the dumb terminal and 1 is the same geometry with the firmware
+        # driving the cursor. Reporting only body 0 made QueryMode(1) fail,
+        # which is exactly what ConOut->Mode->Mode returns -- so a guest that
+        # asks about the current mode got EFI_UNSUPPORTED for it.
+        if mode > 1:
             return C.EFI_UNSUPPORTED
         if cols_p:
             self.write_u64(cols_p, 80)

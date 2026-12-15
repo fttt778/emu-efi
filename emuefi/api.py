@@ -516,6 +516,10 @@ SIMPLE_TEXT_OUTPUT = (
         ("Row", "UINTN", "in"),
     )),
     _this(0x40, "EnableCursor", (("Visible", "BOOLEAN", "in"),)),
+    # Mode is not a method: it is a pointer to EFI_SIMPLE_TEXT_OUTPUT_MODE.
+    # Listing it here keeps the interface description complete, and
+    # ``method_in_interface`` still ignores it because it is a Field.
+    Field(0x48, "Mode", "EFI_SIMPLE_TEXT_OUTPUT_MODE*"),
 )
 
 SIMPLE_TEXT_INPUT = (
