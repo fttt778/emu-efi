@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "emuefi"
+version = "0.1.0"
+description = "Run UEFI applications in userspace and assert on the firmware calls they make"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "YG" }]
+keywords = ["uefi", "efi", "emulator", "unicorn", "bootloader", "testing"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Boot",
+]
+dependencies = ["unicorn>=2.0"]
+
+[project.optional-dependencies]
+build = ["keystone-engine>=0.9"]
+test = ["pytest>=7", "pycparser>=2.21"]
+disasm = ["capstone>=5.0"]
+all = ["keystone-engine>=0.9", "capstone>=5.0", "pytest>=7", "pycparser>=2.21"]
+
+[project.scripts]
+uefi = "emuefi.cli:main"
+
+[project.urls]
+Homepage = "https://example.invalid/emuefi"
+
+[tool.setuptools.packages.find]
+include = ["emuefi*"]
+
+# pytest configuration lives in pytest.ini, which takes precedence over this
+# file. Duplicating it here would silently do nothing, which is worse than
+# having it in one place.
+
+[tool.ruff]
+line-length = 88
+target-version = "py39"
+
+[tool.ruff.lint]
+# Correctness and import hygiene, not style dogma.
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM"]
+ignore = [
+    # Percent formatting is used consistently throughout, including in the
+    # format strings that mirror the C-level hex layout. Rewriting those to
+    # f-strings would churn every handler for no readability gain.
+    "UP031",
+    # Line length is a preference, not a defect; the code stays near 88 anyway.
+    "E501",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests import after sys.path manipulation, which E402 would flag.
+"tests/*" = ["E402"]
+"examples/*" = ["E402"]

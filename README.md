@@ -1,0 +1,207 @@
+# emuefi
+
+Run UEFI applications in userspace, then assert on the firmware calls they made.
+
+`emuefi` is a UEFI-model test harness. You give it a PE32+ EFI application; it
+maps the image into an emulated address space, presents a fake firmware built
+from real UEFI 2.10 structure layouts, and records every protocol call the
+application makes -- in order, with arguments and status codes.
+
+```
+pip install emuefi            # unicorn only
+pip install emuefi[build]     # + keystone, to assemble test programs from asm
+pip install emuefi[all]       # + capstone for `uefi disasm`, + pytest
+```
+
+## Why
+
+Testing a boot loader usually means a reboot. That is a poor feedback loop for
+a bug like "the file opened but `Read` returned `EFI_BUFFER_TOO_SMALL`", because
+each attempt costs a power cycle and gives you a photograph of a screen.
+
+`emuefi` turns those into a unit test:
+
+```python
+from emuefi import Emulator, FakeVolume
+
+app = open("app.efi", "rb").read()
+
+vol = FakeVolume("FS0")
+vol.add("\\EFI\\BOOT\\app.efi", content=app)
+
+emu = Emulator(app, volumes=[vol]).run()
+
+assert emu.statuses_of("File.Open") == [0]
+assert emu.statuses_of("File.Read") == [0]
+assert emu.screen == "loaded\r\n"
+```
+
+`Emulator` accepts either a path or the image bytes. The volumes you pass in are
+what the guest sees; nothing touches your real filesystem.
+
+When it fails you get the ordered call trace, so you know exactly which call
+returned what:
+
+```
+--- firmware calls ---
+  BS.LocateProtocol                        x1   [EFI_SUCCESS]
+  SFS.OpenVolume                           x1   [EFI_SUCCESS]
+  File.Open                                x1   [EFI_NOT_FOUND]
+```
+
+## What it is not
+
+It does not emulate firmware. There is no CSM, no PEI/DXE dispatch, no ACPI, no
+interrupt controller, and no attempt at timing fidelity. OVMF under QEMU tests
+the *firmware*; `emuefi` tests *your application's protocol sequence*. The two
+answer different questions, and the fast one is the one you want in CI.
+
+## The toolkit
+
+The emulator is one part. The `uefi` command exposes the rest, and it works
+from a bare checkout with no install:
+
+```bash
+python -m emuefi api tables        # the services tables and their sizes
+python -m emuefi api runtime       # every Runtime Services method, with args
+python -m emuefi api struct EFI_TIME
+python -m emuefi api protocols     # GUIDs, from the spec, checked by tests
+python -m emuefi disasm 4889d0488b4040ff5008c3
+python -m emuefi inspect app.efi
+python -m emuefi build app.asm app.efi
+python -m emuefi run app.asm
+python -m emuefi header > uefi.h   # C header matching what is modelled
+```
+
+Every command takes `--json`. The offsets, argument lists and GUIDs come from
+one catalogue, `emuefi/api.py`, and `tests/test_api_catalog.py` checks that
+catalogue against the tables the emulator actually builds — so the
+documentation cannot claim something the firmware does not do.
+
+`disasm` is the one worth trying first. A firmware call is an indirect call
+through a pointer, and the offset is the entire meaning of the instruction:
+
+```
+0x00001004  4889d0      mov rax, rdx
+0x00001007  488b4040    mov rax, qword ptr [rax + 0x40]
+0x00001016  ff5008      call qword ptr [rax + 8]
+                        -> ConOut.OutputString
+```
+
+If you are handing this repository to an agent, point it at
+[`AGENT.md`](AGENT.md): capability limits, the failure modes that cost the most
+time, and what to check before claiming a change works.
+
+## What is modelled
+
+Built to the layouts in UEFI 2.10, so field offsets and status codes match the
+specification rather than an approximation of it.
+
+| Area | Coverage |
+|---|---|
+| Boot Services | `AllocatePool`/`Pages`, `GetMemoryMap`, `HandleProtocol`, `LocateProtocol`, `LocateHandleBuffer`, `OpenProtocol`, `LoadImage`, `StartImage`, `Exit`, `ExitBootServices`, `CopyMem`/`SetMem`, `SetWatchdogTimer`, events |
+| Runtime Services | `GetVariable`, `SetVariable`, `GetNextVariableName`, `QueryVariableInfo`, `GetTime`, `SetVirtualAddressMap`, `ConvertPointer`, `ResetSystem`; hardware-dependent ones return `EFI_UNSUPPORTED` rather than a null slot |
+| Simple Text Output | all eight methods, accumulated into `screen` |
+| Simple Text Input | `Reset`, `ReadKeyStroke` from a scripted key queue |
+| Simple File System | `OpenVolume` plus the full `EFI_FILE_PROTOCOL` (open, read, write, seek, get/set info, flush, delete) |
+| Graphics Output | `QueryMode`, `SetMode`, `Blt` |
+| Simple Network | all fourteen methods, transmit/receive with real frame bytes |
+| Loaded Image | device path, load options, parent handle |
+| Device paths | parse and build file path, hard drive, PCI, end nodes |
+
+Two behaviours are modelled deliberately, because real drivers get them wrong:
+
+* `Read` at end of file returns `EFI_SUCCESS` with `Size = 0`. A loop that
+  treats success as "more data" hangs on hardware; it hangs here too.
+* `Receive` on an empty queue returns `EFI_NOT_READY`, not an error.
+* `GetVariable` with `Data == NULL` returns `EFI_BUFFER_TOO_SMALL` and writes
+  the required size, per spec 8.2.1 — not `EFI_SUCCESS`. The two-call
+  size-then-read pattern only works if this is right.
+
+The variable store is keyed by `(VendorGuid, Name)`, because names are not
+unique on their own: `BootOrder` exists in the global namespace and nowhere
+else, but two vendors may both define `Setup`. Boot-services-only variables
+stop being visible once `ExitBootServices` has been called.
+
+## Observability
+
+Everything the guest did, from the outside:
+
+```python
+emu.screen                 # everything written to ConOut
+emu.trace                  # [(function name, status), ...] in call order
+emu.trace_summary()        # grouped, with status names decoded
+emu.statuses_of("File.Read")   # just the status codes, in order
+emu.called("BS.Exit")      # was it called at all
+emu.notes                  # decoded arguments: modes, paths, renames, frames
+emu.exit_code              # what the guest passed to BS.Exit
+emu.fault                  # None, or why execution stopped early
+emu.instructions           # instruction count actually executed
+emu.mem_writes             # writes into the image region, capped at 128
+emu.report()               # all of the above as text
+```
+
+## Writing test programs
+
+You can point it at a prebuilt `.efi`, which is the normal case. For tests, it
+is often nicer to assemble a small program instead of checking in a binary, so
+`pebuild` turns x86-64 assembly into a PE32+ application:
+
+```python
+from emuefi import pebuild
+
+image = pebuild.build(source_asm, data=pebuild.utf16z("hello\r\n"))
+```
+
+Inside the source, `__DATA__` is the absolute address of the data blob. See
+`docs/architecture.md` for the assembler's quirks -- it is an assembler, not a
+linker, and its directive support is narrow enough to be worth reading about
+before writing anything long.
+
+## Faults are explicit
+
+A guest that jumps into nothing, never returns, or exhausts the instruction
+budget produces a `fault` string rather than silently finishing:
+
+```python
+emu = Emulator(image, max_instructions=1_000_000).run()
+assert emu.fault is None, emu.fault
+```
+
+The instruction budget matters because Unicorn's own timeout returns without
+raising on some platforms, which would otherwise make "finished" and "gave up"
+look identical.
+
+## Examples
+
+```
+python examples/hello.py       # minimal: one ConOut call
+python examples/readfile.py    # locate -> open volume -> open -> read -> close
+python examples/writefile.py   # fail-safe write: write temp, flush, rename
+python examples/getvar.py      # RuntimeServices->GetVariable, present and absent
+python examples/wrong_slot.py  # the bug this exists for: right status, blank screen
+```
+
+Each prints the call trace and exits non-zero if the expectation fails, so they
+double as smoke tests.
+
+## Tests
+
+```
+pip install -e .[build,test]
+pytest
+```
+
+218 tests, about 3 seconds, no firmware images and no external binaries.
+
+One environment note that costs an afternoon if you hit it: Unicorn probes
+memory by triggering and catching access violations, and on Windows
+`faulthandler` installs a vectored exception handler that prints a full Python
+traceback for each probe. The mapping still succeeds, but the output becomes
+unreadable. `pyproject.toml` therefore passes `-p no:faulthandler`. Calling
+`faulthandler.disable()` in a `conftest.py` does not work, because pytest
+re-installs the plugin afterwards.
+
+## License
+
+MIT.
