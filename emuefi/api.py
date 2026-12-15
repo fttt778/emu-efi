@@ -143,12 +143,15 @@ LOADED_IMAGE = Struct("EFI_LOADED_IMAGE_PROTOCOL", 0x60, (
 
 MEMORY_DESCRIPTOR = Struct("EFI_MEMORY_DESCRIPTOR", 0x28, (
     Field(0x00, "Type", "UINT32"),
-    Field(0x04, "Pad", "UINT32"),
     Field(0x08, "PhysicalStart", "EFI_PHYSICAL_ADDRESS"),
     Field(0x10, "VirtualStart", "EFI_VIRTUAL_ADDRESS"),
     Field(0x18, "NumberOfPages", "UINT64"),
     Field(0x20, "Attribute", "UINT64"),
-), "DescriptorSize is reported by GetMemoryMap; never assume 0x28.")
+), "Five members, size 0x28. There is no Pad member: Type is UINT32 and the "
+   "compiler inserts the four bytes of padding before PhysicalStart on its "
+   "own, which is why a struct read out of a memory map shows zeros at 0x04 "
+   "that belong to no field. DescriptorSize is reported by GetMemoryMap; never "
+   "assume 0x28, and never write descriptors at any other stride.")
 
 EFI_TIME = Struct("EFI_TIME", 0x10, (
     Field(0x00, "Year", "UINT16"),
@@ -423,6 +426,17 @@ BOOT_SERVICES = (
         ("Size", "UINTN", "in"),
         ("Value", "UINT8", "in"),
     ), "VOID"),
+    _m(0x170, "CreateEventEx", (
+        ("Type", "UINT32", "in"),
+        ("NotifyTpl", "EFI_TPL", "in"),
+        ("NotifyFunction", "EFI_EVENT_NOTIFY", "in"),
+        ("NotifyContext", "VOID*", "in"),
+        ("EventGroup", "EFI_GUID*", "in"),
+        ("Event", "EFI_EVENT*", "out"),
+    ), note="Same as CreateEvent plus an event group. Six arguments: the "
+            "EventGroup pointer is the fifth and travels in R9, the out "
+            "pointer is the sixth and goes on the stack past the shadow "
+            "space, which is the easiest one to get wrong."),
 )
 
 

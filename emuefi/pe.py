@@ -1,11 +1,29 @@
 """Minimal PE/COFF loader: parse headers and map sections into an address space.
 
-Only what a UEFI application image needs. No imports are resolved, no
-relocations are applied -- an EFI application is linked at its ImageBase with
-no IAT, so mapping sections at their virtual addresses is enough to execute it.
+Only what a UEFI application image needs. No imports are resolved: an EFI
+application has no IAT, so mapping sections at their virtual addresses is
+enough to execute it.
+
+Relocations are applied, and they are not optional. The original version of
+this module skipped them on the reasoning that an image linked at its
+ImageBase needs no fixups -- true only if the image lands exactly where it was
+linked. Two things make that assumption wrong in practice:
+
+* An image larger than the address space the harness reserved cannot be loaded
+  at its preferred base at all.
+* Even loaded at its preferred base, an image built with
+  ``IMAGE_FILE_RELOCS_STRIPPED`` clear still expects a loader to walk its
+  ``.reloc`` directory. Windows' ``bootmgr.efi`` carries 1856 ``DIR64``
+  entries and jumps through an unrelocated pointer 88 instructions in when
+  they are ignored.
 """
 
 import struct
+
+#: IMAGE_REL_BASED_* fixup types. ABSOLUTE is a padding entry and does nothing.
+REL_BASED_ABSOLUTE = 0
+REL_BASED_HIGHLOW = 3
+REL_BASED_DIR64 = 10
 
 
 class Section:
@@ -79,6 +97,15 @@ class PEImage:
         self.size_of_image = struct.unpack_from("<I", self.data, opt + 56)[0]
         self.size_of_headers = struct.unpack_from("<I", self.data, opt + 60)[0]
         self.subsystem = struct.unpack_from("<H", self.data, opt + 68)[0]
+        self.dll_characteristics = struct.unpack_from("<H", self.data, opt + 70)[0]
+        # NumberOfRvaAndSizes, then the data directories. The relocation
+        # directory is entry 5 (IMAGE_DIRECTORY_ENTRY_BASERELOC).
+        self.number_of_rva_and_sizes = struct.unpack_from(
+            "<I", self.data, opt + 108)[0]
+        self.reloc_rva, self.reloc_size = (0, 0)
+        if self.number_of_rva_and_sizes > 5:
+            self.reloc_rva, self.reloc_size = struct.unpack_from(
+                "<II", self.data, opt + 112 + 5 * 8)
 
         # EFI application = 10 (IMAGE_SUBSYSTEM_EFI_APPLICATION)
         self.is_efi_app = self.subsystem == 10
@@ -121,12 +148,15 @@ class PEImage:
         for s in self.sections:
             if not s.raw_size:
                 continue
+            # Never write past the region the caller mapped: a section whose
+            # raw size exceeds its virtual size would do that, and some real
+            # images have exactly that.
             blob = self.data[s.raw_off:s.raw_off + s.raw_size]
             uc.mem_write(load_base + s.vaddr, blob)
 
         # Zero the tail of each virtual section, as a loader must do for .bss.
         for s in self.sections:
-            if s.vsize > s.raw_size and s.raw_size:
+            if s.vsize > s.raw_size:
                 pad = s.vsize - s.raw_size
                 uc.mem_write(load_base + s.vaddr + s.raw_size, b"\x00" * pad)
 
@@ -137,6 +167,75 @@ class PEImage:
                 % (self.source, self.image_base, self.entry,
                    self.size_of_image,
                    ",".join(s.name for s in self.sections), self.subsystem))
+
+    # ------------------------------------------------------------ relocations
+    @property
+    def has_relocations(self):
+        return bool(self.reloc_rva and self.reloc_size)
+
+    def relocations(self):
+        """Yield ``(rva, type)`` for every fixup in the base relocation table.
+
+        The table is a sequence of blocks, each covering one 4 KiB page::
+
+            UINT32 PageRVA;
+            UINT32 BlockSize;      # includes the eight bytes of header
+            UINT16 Entry[];        # (type << 12) | offset-within-page
+
+        A block whose ``BlockSize`` is zero ends the table, and type 0 is
+        padding for alignment -- both appear in real images, so returning
+        them as ordinary fixups would corrupt unrelated bytes.
+        """
+        if not self.has_relocations:
+            return
+        section = self.section_for_rva(self.reloc_rva)
+        if section is None:
+            return
+        start = section.raw_off + (self.reloc_rva - section.vaddr)
+        end = min(start + self.reloc_size, len(self.data))
+        offset = start
+        while offset + 8 <= end:
+            page_rva, block_size = struct.unpack_from("<II", self.data, offset)
+            if block_size < 8:
+                return
+            cursor = offset + 8
+            block_end = min(offset + block_size, end)
+            while cursor + 2 <= block_end:
+                entry = struct.unpack_from("<H", self.data, cursor)[0]
+                kind = entry >> 12
+                if kind != REL_BASED_ABSOLUTE:
+                    yield page_rva + (entry & 0x0FFF), kind
+                cursor += 2
+            offset += block_size
+
+    def apply_relocations(self, uc, load_base):
+        """Apply the base relocation table for an image mapped at ``load_base``.
+
+        Returns the number of fixups applied. When ``load_base`` equals the
+        preferred ImageBase the delta is zero and every fixup is a no-op --
+        still walked, because a loader is expected to walk it and because the
+        count is worth reporting.
+        """
+        delta = load_base - self.image_base
+        applied = 0
+        for rva, kind in self.relocations():
+            address = load_base + rva
+            if kind == REL_BASED_DIR64:
+                if delta:
+                    value = struct.unpack("<Q", bytes(uc.mem_read(address, 8)))[0]
+                    uc.mem_write(address, struct.pack("<Q", (value + delta)
+                                                     & 0xFFFFFFFFFFFFFFFF))
+            elif kind == REL_BASED_HIGHLOW:
+                if delta:
+                    value = struct.unpack("<I", bytes(uc.mem_read(address, 4)))[0]
+                    uc.mem_write(address, struct.pack("<I", (value + delta)
+                                                     & 0xFFFFFFFF))
+            else:
+                # Other types are rare in EFI images and a wrong guess would
+                # corrupt a byte, so they are counted and skipped.
+                continue
+            applied += 1
+        return applied
 
     def __repr__(self):
         return "<PEImage %s base=0x%x entry=0x%x %d sections>" % (

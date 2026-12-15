@@ -111,15 +111,15 @@ def test_follows_the_table_across_a_callee_saved_register():
 def test_unknown_offset_is_left_blank_not_guessed():
     """An offset with no method must not produce a name.
 
-    Boot Services has no method at 0x170 -- that is one past the end of the
-    struct. Guessing here would send the reader to a real method that the code
-    does not call.
+    Boot Services ends at 0x178: CreateEventEx sits at 0x170, so 0x178 is one
+    past the last slot. Guessing here would send the reader to a real method
+    that the code does not call.
     """
     source = """
         sub rsp, 0x38
         mov rax, rdx
         mov rax, [rax+0x60]
-        call qword ptr [rax+0x170]
+        call qword ptr [rax+0x178]
         add rsp, 0x38
         ret
     """
@@ -302,7 +302,7 @@ def test_cli_api_tables_runs(capsys):
     assert cli.main(["api", "tables"]) == 0
     out = capsys.readouterr().out
     assert "boot" in out and "runtime" in out
-    assert "0x170" in out
+    assert "0x178" in out
 
 
 def test_cli_api_tables_json(capsys):
@@ -313,7 +313,8 @@ def test_cli_api_tables_json(capsys):
     data = json.loads(capsys.readouterr().out)
     assert {row["table"] for row in data} == {"boot", "runtime"}
     boot = [row for row in data if row["table"] == "boot"][0]
-    assert boot["header_size"] == "0x170"
+    # 0x18 header plus 44 method slots: CreateEventEx is the last one.
+    assert boot["header_size"] == "0x178"
 
 
 def test_cli_api_struct_json(capsys):

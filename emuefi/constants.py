@@ -198,6 +198,20 @@ EfiRuntimeServicesData = 6
 EfiConventionalMemory = 7
 EfiMaxMemoryType = 14
 
+# ---------------------------------------------------------------- allocate types
+#: EFI_ALLOCATE_TYPE. AllocateAddress is a demand for one exact address and
+#: AllocateMaxAddress for one at or below the value passed in; treating either
+#: as "anywhere" gives the caller a success it cannot act on.
+AllocateAnyPages = 0
+AllocateMaxAddress = 1
+AllocateAddress = 2
+
+# --------------------------------------------------- memory map attributes
+#: Memory a guest can read and write, cacheable and write-back.
+EFI_MEMORY_WB = 0x0000000000000008
+#: Uncacheable. Used here for regions that are mapped but not usable RAM.
+EFI_MEMORY_UC = 0x0000000000000001
+
 # ---------------------------------------------------------------- alloc pool types
 EFI_BOOT_SERVICES_DATA = EfiBootServicesData
 EFI_LOADER_DATA = EfiLoaderData

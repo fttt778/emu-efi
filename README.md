@@ -56,6 +56,27 @@ interrupt controller, and no attempt at timing fidelity. OVMF under QEMU tests
 the *firmware*; `emuefi` tests *your application's protocol sequence*. The two
 answer different questions, and the fast one is the one you want in CI.
 
+## Real binaries
+
+An image this project did not build is a better test of the fake firmware than
+any test written against it, because it was built by somebody else and does not
+care what this project believes. Point one at it:
+
+```bash
+python -m emuefi run /path/to/bootmgfw.efi --firmware
+```
+
+`--firmware` places the image at the base it was linked for and applies its
+base relocations. Without it, the compact layout stays in force -- which is
+what an image from `uefi build` expects.
+
+Seven real binaries found on a normal Windows installation are exercised by the
+test suite when they are present, and skipped on any host that does not have
+them. They found seven interface defects that 330 tests written against the
+emulator could not, all of the same shape: a field the fake firmware filled in
+was zero, or an argument it accepted was ignored. `docs/14-real-binaries.md`
+has the list and why each one mattered.
+
 ## The toolkit
 
 The emulator is one part. The `uefi` command exposes the rest, and it works
@@ -251,7 +272,9 @@ pip install -e .[build,test]
 pytest
 ```
 
-246 tests, about 3 seconds, no firmware images and no external binaries.
+396 tests, about 7 seconds, no firmware images and no external binaries. The
+real-binary tests skip themselves when the host has none, so a clean Linux CI
+runner still runs 370 of them.
 
 One environment note that costs an afternoon if you hit it: Unicorn probes
 memory by triggering and catching access violations, and on Windows

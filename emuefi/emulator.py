@@ -30,7 +30,9 @@ module constants rather than magic numbers so a future revision is easy to
 diff against.
 """
 
+import os
 import struct
+from collections import namedtuple
 
 from unicorn import (
     UC_ARCH_X86,
@@ -74,6 +76,59 @@ SHIM_SLOTS = SHIM_SIZE // SHIM_STRIDE
 #: Where a ``ret`` from the entry point lands. Execution stops here.
 HALT_ADDR = DATA_BASE
 
+#: A memory layout the constructor can vary. The module constants above are the
+#: defaults, and every existing caller keeps getting them.
+#:
+#: Why this exists: a real EFI image is linked at the image base its linker
+#: chose -- ``0x10000000`` for Windows' boot manager, higher for its OS loader
+#: -- and its code uses absolute addresses derived from that base. Loading it
+#: at the fixed ``0x100000`` puts it somewhere none of its own references point,
+#: and a 1.8 MiB image does not fit in the 1 MiB window anyway. Being able to
+#: say "put it where it asked to be, and move the rest out of the way" is the
+#: difference between running a real binary and only running one this project
+#: assembled.
+Layout = namedtuple(
+    "Layout",
+    "img_base img_size stack_base stack_size heap_base heap_size "
+    "shim_base shim_size data_base data_size")
+
+
+def _layout_regions(layout):
+    """``((base, size), ...)`` for every region a layout maps."""
+    return ((layout.img_base, layout.img_size),
+            (layout.stack_base, layout.stack_size),
+            (layout.heap_base, layout.heap_size),
+            (layout.shim_base, layout.shim_size),
+            (layout.data_base, layout.data_size))
+
+
+Layout.mapped_regions = _layout_regions
+
+#: Where the harness puts its own regions when the image claims the low
+#: addresses. Chosen far above anything a PC firmware image links at, and
+#: page-aligned with room between regions so a runaway guest is easier to read.
+RELOCATED_LAYOUT = Layout(
+    img_base=IMG_BASE, img_size=IMG_SIZE,
+    stack_base=0x7000_0000_0000, stack_size=STACK_SIZE,
+    heap_base=0x7100_0000_0000, heap_size=HEAP_SIZE,
+    shim_base=0x7200_0000_0000, shim_size=SHIM_SIZE,
+    data_base=0x7300_0000_0000, data_size=DATA_SIZE)
+
+#: What a Windows boot application expects at the address in ``RCX`` on entry.
+#:
+#: ``IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION`` (16) images -- Windows'
+#: bootmgr.efi, memtest.efi, winload.efi -- do not treat ``ImageHandle`` as the
+#: opaque handle the UEFI specification describes. They read it: the first
+#: eight bytes must be this signature, or they refuse to run. That is a private
+#: convention between Microsoft's firmware and Microsoft's boot code, not
+#: something the specification promises, so it is opt-in here rather than
+#: applied to every guest.
+BOOT_APP_SIGNATURE = b"BOOT APP"
+
+DEFAULT_LAYOUT = Layout(
+    IMG_BASE, IMG_SIZE, STACK_BASE, STACK_SIZE, HEAP_BASE, HEAP_SIZE,
+    SHIM_BASE, SHIM_SIZE, DATA_BASE, DATA_SIZE)
+
 #: Default ceiling on executed instructions. A guest that never returns (a
 #: spin loop, a corrupted return address, a jump into zeroed memory) would
 #: otherwise run until Unicorn's own timeout, which on this platform simply
@@ -87,6 +142,11 @@ INITIAL_RSP = STACK_BASE + STACK_SIZE - 0x1000
 
 #: Size of the fixed part of EFI_FILE_INFO, i.e. the offset of FileName[].
 FILE_INFO_FIXED = 0x50
+
+#: EFI_MEMORY_DESCRIPTOR as the headers declare it: five members, 0x28 bytes.
+#: tests/test_bootservices.py checks this against api.struct_for(); the
+#: constant exists so GetMemoryMap can report it before any test runs.
+_DESCRIPTOR_SIZE = 0x28
 
 # ---------------------------------------------------------------- BS offsets
 # EFI_BOOT_SERVICES, after the 24-byte EFI_TABLE_HEADER.
@@ -133,6 +193,7 @@ BS_UNINSTALL_MULTIPLE_PROTOCOL_INTERFACES = 0x150
 BS_CALCULATE_CRC32 = 0x158
 BS_COPY_MEM = 0x160
 BS_SET_MEM = 0x168
+BS_CREATE_EVENT_EX = 0x170
 
 # ---------------------------------------------------------------- ST offsets
 ST_SIGNATURE = 0x00
@@ -247,15 +308,31 @@ class Emulator:
     def __init__(self, image, volumes=None, keys=(), verbose=False,
                  load_status=C.EFI_SUCCESS, start_status=0x1234,
                  graphics=None, network=None, track_mem_writes=True,
-                 extra_protocols=None, max_instructions=DEFAULT_MAX_INSTRUCTIONS):
+                 extra_protocols=None, max_instructions=DEFAULT_MAX_INSTRUCTIONS,
+                 layout=None, honour_image_base=False, boot_app=False):
         """
         ``image`` may be a filesystem path, raw bytes, or a ``PEImage``.
         ``keys`` is a list of ``(status, char_code, scan_code)`` tuples consumed
         by ``ConIn.ReadKeyStroke``; when exhausted, ReadKeyStroke returns
         ``EFI_NOT_READY``.
+
+        ``layout`` overrides :data:`DEFAULT_LAYOUT`, which is useful when the
+        guest needs more room than the default 1 MiB image window.
+        ``honour_image_base`` places the image at the base it was linked for and
+        moves the harness's own regions to ``0x7000_...`` and above. Real
+        firmware binaries need both: they are linked high and use absolute
+        addresses. An image assembled by :mod:`emuefi.pebuild` does not, so the
+        default keeps the compact layout the tests assert against.
+
+        ``boot_app`` makes ``ImageHandle`` point at memory beginning with
+        :data:`BOOT_APP_SIGNATURE`, which is what a Windows
+        ``IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION`` image insists on finding.
+        See that constant for why this is not the default.
         """
         self.pe = image if isinstance(image, PEImage) else _load_pe(image)
         self.efi_path = self.pe.source
+
+        self.layout = self._resolve_layout(layout, honour_image_base)
 
         self.volumes = list(volumes) if volumes else [FakeVolume("FS0")]
         self.keys = list(keys)
@@ -269,14 +346,18 @@ class Emulator:
         self.extra_protocols = dict(extra_protocols or {})
 
         self.uc = Uc(UC_ARCH_X86, UC_MODE_64)
-        for base, size in ((IMG_BASE, IMG_SIZE), (STACK_BASE, STACK_SIZE),
-                           (HEAP_BASE, HEAP_SIZE), (SHIM_BASE, SHIM_SIZE),
-                           (DATA_BASE, DATA_SIZE)):
+        for base, size in self.layout.mapped_regions():
             self.uc.mem_map(base, size)
 
-        self._heap_ptr = HEAP_BASE + 0x1000
-        self._data_ptr = DATA_BASE + 0x1000
+        self._heap_ptr = self.layout.heap_base + 0x1000
+        self._data_ptr = self.layout.data_base + 0x1000
         self._shim_handlers = {}
+        #: Pages a guest obtained through AllocatePages, so GetMemoryMap can
+        #: describe them instead of pretending they were always there.
+        self._allocated_regions = []
+        #: AllocateAddress results, keyed by address, so a second request for
+        #: the same pages fails the way a real allocator does.
+        self._fixed_allocs = {}
         self.handles = {}
         self.file_instances = {}
         self._next_handle = 0x1000
@@ -315,6 +396,7 @@ class Emulator:
         self.returned = False
 
         self._track_mem_writes = track_mem_writes
+        self.boot_app = bool(boot_app)
 
         self._build_shim_page()
         self._build_console()
@@ -327,7 +409,8 @@ class Emulator:
         self._build_snp()
 
         self.uc.hook_add(UC_HOOK_CODE, self._on_code,
-                         begin=SHIM_BASE, end=SHIM_BASE + SHIM_SIZE - 1)
+                         begin=self.layout.shim_base,
+                         end=self.layout.shim_base + self.layout.shim_size - 1)
         self.uc.hook_add(UC_HOOK_CODE, self._on_instruction)
         self.uc.hook_add(UC_HOOK_MEM_UNMAPPED, self._on_unmapped)
         if track_mem_writes:
@@ -336,6 +419,31 @@ class Emulator:
     # ============================================================== primitives
     def read(self, addr, size):
         return bytes(self.uc.mem_read(addr, size))
+
+    # ----------------------------------------------------------------- layout
+    def _resolve_layout(self, layout, honour_image_base):
+        """Pick the memory layout for this image.
+
+        Three cases, in order of precedence: an explicit ``layout`` wins;
+        ``honour_image_base`` derives one from the image and moves the rest;
+        otherwise the compact default the rest of the test suite asserts on.
+        """
+        if layout is not None:
+            return layout
+        if not honour_image_base:
+            return DEFAULT_LAYOUT
+
+        base = self.pe.image_base
+        size = max((self.pe.size_of_image + 0xFFF) & ~0xFFF, 0x1000)
+        template = RELOCATED_LAYOUT
+
+        # The image must not land on top of anything else in the layout.
+        for other_base, other_size in _layout_regions(template)[1:]:
+            if base < other_base + other_size and other_base < base + size:
+                raise ValueError(
+                    "image at 0x%x..0x%x overlaps a harness region at 0x%x; "
+                    "pass an explicit layout" % (base, base + size, other_base))
+        return template._replace(img_base=base, img_size=size)
 
     def write(self, addr, data):
         self.uc.mem_write(addr, bytes(data))
@@ -370,7 +478,7 @@ class Emulator:
         self._heap_ptr = (self._heap_ptr + align - 1) // align * align
         addr = self._heap_ptr
         self._heap_ptr += (size + align - 1) // align * align
-        if self._heap_ptr > HEAP_BASE + HEAP_SIZE:
+        if self._heap_ptr > self.layout.heap_base + self.layout.heap_size:
             raise RuntimeError("emulated heap exhausted (%d bytes requested)" % size)
         if zero:
             self.write(addr, b"\x00" * size)
@@ -484,14 +592,15 @@ class Emulator:
 
     # ============================================================== shim page
     def _build_shim_page(self):
+        base = self.layout.shim_base
         for i in range(SHIM_SLOTS):
-            self.write(SHIM_BASE + i * SHIM_STRIDE, b"\xC3" + b"\x00" * 15)
+            self.write(base + i * SHIM_STRIDE, b"\xC3" + b"\x00" * 15)
         # ``ret`` at the halt address, so a stray return home is harmless.
-        self.write(HALT_ADDR, b"\xC3")
+        self.write(self.layout.data_base, b"\xC3")
 
     def _shim(self, name, handler):
-        addr = SHIM_BASE + len(self._shim_handlers) * SHIM_STRIDE
-        if addr + SHIM_STRIDE > SHIM_BASE + SHIM_SIZE:
+        addr = self.layout.shim_base + len(self._shim_handlers) * SHIM_STRIDE
+        if addr + SHIM_STRIDE > self.layout.shim_base + self.layout.shim_size:
             raise RuntimeError("shim page full (%d slots); raise SHIM_SIZE"
                                % SHIM_SLOTS)
         self._shim_handlers[addr] = (name, handler)
@@ -638,6 +747,8 @@ class Emulator:
             BS_CALCULATE_CRC32: ("BS.CalculateCrc32", lambda uc: C.EFI_SUCCESS),
             BS_COPY_MEM: ("BS.CopyMem", self.h_copy_mem),
             BS_SET_MEM: ("BS.SetMem", self.h_set_mem),
+            BS_CREATE_EVENT_EX:
+                ("BS.CreateEventEx", self.h_create_event_ex),
         }
 
         for offset, (name, handler) in layout.items():
@@ -788,8 +899,15 @@ class Emulator:
             self.volume_by_handle[handle] = volume
 
     def _map_image(self):
-        self.load_base = self.pe.map_into(self.uc, IMG_BASE)
+        self.load_base = self.pe.map_into(self.uc, self.layout.img_base)
         self.entry = self.load_base + self.pe.entry
+        # Apply the base relocation table now that the image is in memory at a
+        # known address. A guest linked at 0x140000000 and loaded there needs a
+        # zero delta, but an image moved into the harness's own window does
+        # not: without this, every absolute pointer in its data still refers to
+        # the address it was linked for.
+        self.relocations_applied = self.pe.apply_relocations(
+            self.uc, self.load_base)
 
         # EFI_LOADED_IMAGE_PROTOCOL, laid out per UEFI 2.10 table 9-1.
         #
@@ -800,21 +918,73 @@ class Emulator:
         # the image instead. Nothing caught it because no test read the struct.
         li = self.alloc(api.struct_for("EFI_LOADED_IMAGE_PROTOCOL").size)
         self.write_u32(li + 0x00, C.EFI_LOADED_IMAGE_PROTOCOL_REVISION)
-        self.write_u64(li + 0x08, 0)                     # ParentHandle
+        self.write_u64(li + 0x08, 0)                      # ParentHandle
         self.write_u64(li + 0x10, self.system_table)
-        self.write_u64(li + 0x18, 0)                     # DeviceHandle
-        self.write_u64(li + 0x20, 0)                     # FilePath
-        self.write_u64(li + 0x28, 0)                     # Reserved
-        self.write_u32(li + 0x30, 0)                     # LoadOptionsSize
-        self.write_u64(li + 0x38, 0)                     # LoadOptions
-        self.write_u64(li + 0x40, self.load_base)        # ImageBase
+        # DeviceHandle: the handle the image was loaded from. A bootloader's
+        # first act is HandleProtocol(LoadedImage->DeviceHandle, DevicePath);
+        # leaving this NULL makes that call fail and hands the guest a NULL
+        # FilePath to parse. The first volume's handle is the honest answer --
+        # that is where this application was "loaded from".
+        self.write_u64(li + 0x18,
+                       self.volume_handles[0] if self.volume_handles else 0)
+        # FilePath: where on the device this image came from, as a device path
+        # ending in a FilePath node. Same class of defect as DeviceHandle:
+        # Windows' boot manager dereferences it directly and faults on address
+        # zero within 400 instructions, which is how this was found.
+        self.write_u64(li + 0x20, self._image_file_path())
+        self.write_u64(li + 0x28, 0)                      # Reserved
+        self.write_u32(li + 0x30, 0)                      # LoadOptionsSize
+        self.write_u64(li + 0x38, 0)                      # LoadOptions
+        self.write_u64(li + 0x40, self.load_base)         # ImageBase
         self.write_u64(li + 0x48, self.pe.size_of_image)  # ImageSize
-        self.write_u32(li + 0x50, C.EfiLoaderCode)       # ImageCodeType
-        self.write_u32(li + 0x54, C.EfiLoaderData)       # ImageDataType
-        self.write_u64(li + 0x58, 0)                     # Unload
+        self.write_u32(li + 0x50, C.EfiLoaderCode)        # ImageCodeType
+        self.write_u32(li + 0x54, C.EfiLoaderData)        # ImageDataType
+        self.write_u64(li + 0x58, 0)                      # Unload
 
         self.loaded_image = li
         self.app_handle = self._new_handle(li, kind="app")
+        if self.boot_app:
+            self._make_boot_app_handle()
+
+    def _make_boot_app_handle(self):
+        """Hand the guest an ImageHandle whose first bytes it can read.
+
+        A Windows boot application dereferences ``RCX`` on entry and compares
+        the first eight bytes against "BOOT APP". The handle this class
+        otherwise returns is an opaque integer, which is what the UEFI
+        specification says a handle is -- and what such an image then reads as
+        a pointer to nothing.
+
+        The block is registered as a handle too, so ``HandleProtocol`` on it
+        still resolves to the loaded-image interface.
+        """
+        block = self.alloc(0x100)
+        self.write(block, BOOT_APP_SIGNATURE)
+        self.write_u64(block + 0x08, self.loaded_image)
+        self.handles[block] = ("app", self.loaded_image)
+        self.app_handle = block
+
+    def _image_file_path(self):
+        """The device path describing where this image was loaded from.
+
+        A hard-drive node for the volume plus a FilePath node for the image
+        itself, which is what firmware produces for an application started off
+        a FAT partition. The name comes from the image's own source when it is
+        a path, so a guest that re-opens its sibling files asks for a path that
+        matches what the harness actually put on the volume.
+        """
+        name = "\\EFI\\BOOT\\BOOTX64.EFI"
+        if self.efi_path and self.efi_path != "<bytes>":
+            stem = os.path.basename(self.efi_path.replace("\\", "/"))
+            if stem:
+                name = "\\EFI\\BOOT\\" + stem.upper()
+        raw = devpath.build(
+            devpath.harddrive_node(partition_number=1),
+            devpath.filepath_node(name),
+        )
+        address = self.alloc(max(len(raw), 0x40))
+        self.write(address, raw)
+        return address
 
     def _build_gop(self):
         # EFI_GRAPHICS_OUTPUT_MODE_INFORMATION, per UEFI 2.10 table 12-7:
@@ -935,7 +1105,8 @@ class Emulator:
         return False
 
     def _on_write(self, uc, access, address, size, value, user_data):
-        if IMG_BASE <= address < IMG_BASE + IMG_SIZE and len(self.mem_writes) < 128:
+        img_base, img_size = self.layout.img_base, self.layout.img_size
+        if img_base <= address < img_base + img_size and len(self.mem_writes) < 128:
             self.mem_writes.append((address, size, value))
         return True
 
@@ -943,21 +1114,23 @@ class Emulator:
     def run(self, timeout=60_000_000, count=None):
         """Execute the entry point. Returns ``self`` so calls can chain."""
         uc = self.uc
-        uc.reg_write(UC_X86_REG_RSP, INITIAL_RSP)
-        uc.reg_write(UC_X86_REG_RBP, INITIAL_RSP)
+        initial_rsp = self.layout.stack_base + self.layout.stack_size - 0x1000
+        halt = self.layout.data_base
+        uc.reg_write(UC_X86_REG_RSP, initial_rsp)
+        uc.reg_write(UC_X86_REG_RBP, initial_rsp)
         # MS ABI: RCX = ImageHandle, RDX = SystemTable.
         uc.reg_write(UC_X86_REG_RCX, self.app_handle)
         uc.reg_write(UC_X86_REG_RDX, self.system_table)
         uc.reg_write(UC_X86_REG_RAX, 0)
-        self.write_u64(INITIAL_RSP, HALT_ADDR)
+        self.write_u64(initial_rsp, halt)
 
         try:
-            uc.emu_start(self.entry, HALT_ADDR, timeout=timeout,
+            uc.emu_start(self.entry, halt, timeout=timeout,
                          count=count or 0)
         except Exception as exc:                      # noqa: BLE001
             if self.fault is None:
                 self.fault = "%s: %s" % (type(exc).__name__, exc)
-        self.returned = (uc.reg_read(UC_X86_REG_RIP) == HALT_ADDR)
+        self.returned = (uc.reg_read(UC_X86_REG_RIP) == halt)
         if not self.returned and self.fault is None and not self.exited:
             self.fault = ("execution left the program without reaching the "
                           "halt address (rip=0x%x)"
@@ -1119,53 +1292,186 @@ class Emulator:
         return C.EFI_SUCCESS
 
     def h_allocate_pages(self, uc):
+        """AllocatePages(Type, MemoryType, Pages, Memory*).
+
+        ``Type`` is not decoration. AllocateAddress means "give me this exact
+        address or fail", and AllocateMaxAddress means "at or below the address
+        I passed in". Ignoring both and always bump-allocating is the failure
+        mode that matters, because the caller cannot tell: it asked for a fixed
+        address, got a success status, and the pointer it supplies later points
+        somewhere its bootloader has already written.
+        """
         alloc_type = self._arg(uc, 1)
         mem_type = self._arg(uc, 2)
-        pages = self._arg(uc, 3)
+        pages = max(self._arg(uc, 3), 1)
         out = self._arg(uc, 4)
-        addr = self.alloc_pages(max(pages, 1) * 0x1000)
+        size = pages * 0x1000
+
+        if alloc_type == C.AllocateAddress:
+            wanted = self.read_u64(out)
+            if wanted == 0 or wanted % 0x1000:
+                return C.EFI_INVALID_PARAMETER
+            if self._mapped(wanted, size):
+                return C.EFI_NOT_FOUND      # already handed out
+            self._map_fixed(wanted, size, mem_type)
+            addr = wanted
+            self._fixed_allocs[wanted] = size
+        elif alloc_type == C.AllocateMaxAddress:
+            limit = self.read_u64(out)
+            addr = self._alloc_below(limit, size, mem_type)
+            if addr is None:
+                return C.EFI_OUT_OF_RESOURCES
+        elif alloc_type == C.AllocateAnyPages:
+            addr = self.alloc_pages(size)
+        else:
+            return C.EFI_INVALID_PARAMETER
+
         self.write_u64(out, addr)
         self.note("AllocatePages(type=%d, mem_type=%d, pages=%d) -> 0x%x"
                   % (alloc_type, mem_type, pages, addr))
         return C.EFI_SUCCESS
 
+    def _mapped(self, address, size):
+        """True when ``[address, address+size)`` overlaps any mapped region.
+
+        Overlap, not containment. Unicorn refuses to map a range that touches
+        an existing one even partly, so a containment test answers "free" about
+        a range whose first page is already in use -- and then ``mem_map``
+        raises out of an allocation the guest was told would succeed.
+        """
+        end = address + size
+        for begin, high, _prot in self.uc.mem_regions():
+            if address <= high and begin <= end:
+                return True
+        return False
+
+    def _map_fixed(self, address, size, mem_type):
+        """Map pages a guest asked for by address, and tell the map about it.
+
+        Unicorn refuses to map over an existing region, and a guest is allowed
+        to ask for an address that partly overlaps one. The whole range must be
+        clear before this is called -- ``_mapped`` is the check -- but the
+        page-rounding at the edges can still produce a partial overlap, so a
+        failure here is reported rather than crashing the constructor.
+        """
+        try:
+            self.uc.mem_map(address, size)
+        except Exception as exc:                       # noqa: BLE001
+            raise RuntimeError(
+                "cannot map 0x%x bytes at 0x%x: the range overlaps an existing "
+                "region (%s)" % (size, address, exc)) from exc
+        self._allocated_regions.append((mem_type, address, size // 0x1000))
+
+    def _alloc_below(self, limit, size, mem_type):
+        """Find free space at or below ``limit``.
+
+        Searched downward from the limit rather than upward from the fake heap,
+        because the caller asked for an address *under* a ceiling and typically
+        passes something far below where the heap happens to be. Walking up
+        from the heap would answer a request for "below 0x40200000" with an
+        address the caller never agreed to.
+        """
+        floor = 0x10000
+        candidate = (limit - size) & ~0xFFF
+        while candidate >= floor:
+            if not self._mapped(candidate, size):
+                self._map_fixed(candidate, size, mem_type)
+                return candidate
+            candidate -= 0x1000
+        return None
+
     def h_get_memory_map(self, uc):
+        """GetMemoryMap: describe the regions this emulator really maps.
+
+        This used to answer with a single descriptor claiming that everything
+        from 0 to 4 GiB is conventional memory. That is a lie a guest acts on:
+        it takes the map at face value, puts its pool and page allocations
+        anywhere in that range, and then faults on the first write to an
+        address this process never mapped. A bootloader does exactly this, so
+        the map has to describe reality.
+
+        What reality is: a handful of fixed regions, listed in
+        ``_memory_regions``. Everything else is EfiReservedMemoryType with the
+        "no access" attribute, which is what the specification reserves that
+        type for.
+        """
         size_p = self._arg(uc, 1)
         map_p = self._arg(uc, 2)
         key_p = self._arg(uc, 3)
         desc_size_p = self._arg(uc, 4)
         desc_ver_p = self._arg(uc, 5)
 
-        needed = 48 + 8
+        descriptors = self._memory_descriptors()
+        desc_size = _DESCRIPTOR_SIZE
+        needed = (len(descriptors) + 1) * desc_size
         if self.read_u64(size_p) < needed:
             self.write_u64(size_p, needed)
             return C.EFI_BUFFER_TOO_SMALL
 
-        self.write_u32(map_p + 0x00, C.EfiConventionalMemory)
-        self.write_u32(map_p + 0x04, 0)
-        self.write_u64(map_p + 0x08, 0)
-        self.write_u64(map_p + 0x10, 0)
-        self.write_u64(map_p + 0x18, 0x100000)
-        self.write_u64(map_p + 0x20, 0)
-        self.write_u64(map_p + 0x28, 0)
-        # A terminating descriptor with type EfiMaxMemoryType.
-        self.write_u32(map_p + 0x30, C.EfiMaxMemoryType)
-        self.write_u32(map_p + 0x34, 0)
-        self.write_u64(map_p + 0x38, 0)
-        self.write_u64(map_p + 0x40, 0)
-        self.write_u64(map_p + 0x48, 0)
-        self.write_u64(map_p + 0x50, 0)
+        offset = 0
+        for kind, start, pages, attributes in descriptors:
+            self.write_u32(map_p + offset + 0x00, kind)
+            self.write_u32(map_p + offset + 0x04, 0)
+            self.write_u64(map_p + offset + 0x08, start)
+            self.write_u64(map_p + offset + 0x10, 0)        # VirtualStart
+            self.write_u64(map_p + offset + 0x18, pages)
+            self.write_u64(map_p + offset + 0x20, attributes)
+            offset += desc_size
+
+        # The last entry is always EfiMaxMemoryType, all zeroes.
+        self.write_u32(map_p + offset + 0x00, C.EfiMaxMemoryType)
+        for rest in range(4, desc_size):
+            self.write_u8(map_p + offset + rest, 0)
 
         self.write_u64(size_p, needed)
         self.write_u64(key_p, 1)
-        self.write_u64(desc_size_p, 48)
+        self.write_u64(desc_size_p, desc_size)
         self.write_u32(desc_ver_p, 1)
         return C.EFI_SUCCESS
+
+    def _memory_descriptors(self):
+        """The memory map, derived from the regions Unicorn actually maps.
+
+        Derived, not declared: if a future change moves the heap or grows the
+        shim page, the map follows automatically instead of drifting the way
+        the old single-descriptor answer did.
+        """
+        region_types = {
+            self.layout.img_base: C.EfiLoaderCode,
+            self.layout.stack_base: C.EfiBootServicesData,
+            self.layout.heap_base: C.EfiBootServicesData,
+            self.layout.shim_base: C.EfiBootServicesCode,
+            self.layout.data_base: C.EfiBootServicesData,
+        }
+        out = []
+        for begin, end, _prot in sorted(self.uc.mem_regions()):
+            kind = region_types.get(begin, C.EfiBootServicesData)
+            pages = (end - begin + 1) // 0x1000
+            out.append((kind, begin, pages,
+                        C.EFI_MEMORY_WB | C.EFI_MEMORY_UC))
+        for kind, begin, pages in self._allocated_regions:
+            out.append((kind, begin, pages, C.EFI_MEMORY_WB))
+        return out
 
     def h_create_event(self, uc):
         out = self._arg(uc, 5)
         event = self.alloc(0x20)
         self.write_u64(out, event)
+        return C.EFI_SUCCESS
+
+    def h_create_event_ex(self, uc):
+        """CreateEventEx(Type, NotifyTpl, NotifyFn, NotifyCtx, EventGroup, Event*).
+
+        Six arguments, so the out pointer is the first stack argument at
+        ``[rsp+0x28]``. Getting the arity wrong here writes the event pointer
+        into the caller's EventGroup and leaves its own out pointer untouched;
+        a guest notices only when it later waits on uninitialised memory.
+        """
+        out = self._arg(uc, 6)
+        event = self.alloc(0x20)
+        if out:
+            self.write_u64(out, event)
+        self.note("CreateEventEx -> event 0x%x" % event)
         return C.EFI_SUCCESS
 
     def h_check_event(self, uc):

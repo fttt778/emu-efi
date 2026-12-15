@@ -290,6 +290,51 @@ because it is data but because `tests/test_api_catalog.py` compares it to the
 spec, to the emulator's own constants, and to the constructed firmware — three
 independent things, none of which is "the catalogue".
 
+## The second opinion: the headers, and a real bootloader
+
+The three checks above are still all inside this repository. They caught the
+errors that came from typos, but they cannot catch an error that both the
+catalogue and the test got from the same misreading of the specification, and
+they say nothing about whether a guest can actually *use* what the firmware
+claims to offer.
+
+Two things were added for that, and between them they found seven defects that
+396 lines of tests written against the emulator did not. `docs/14-real-binaries.md`
+is the full account; the mechanism is what belongs here.
+
+**The headers as an oracle.** `tests/speccheck.py` reads the EDK2 declarations
+vendored under `tests/spec/` and computes each struct layout the way a compiler
+does: resolve typedef chains, align each member, pad the aggregate. It never
+encodes an offset, so it cannot repeat the catalogue's numbers back at it.
+`tests/test_spec.py` then checks the engine itself against offsets transcribed
+by hand from the specification text, which makes three mutually independent
+sources: the text, the headers, and the catalogue. Any two agreeing is
+evidence; all three agreeing is as good as it gets without a compiler.
+
+That is how `CreateEventEx` was found missing and `EFI_MEMORY_DESCRIPTOR` was
+found to have invented a `Pad` member.
+
+**The binaries as a judge.** `tests/test_real_images.py` runs the EFI binaries
+that ship with Windows. They are the only thing here that was built against
+the real specification by somebody with no knowledge of this project, and they
+object immediately to anything the emulator got wrong:
+
+| The firmware supplied | The guest did |
+|---|---|
+| `LoadedImage.DeviceHandle == 0` | `HandleProtocol(0, &DevicePath)` → NULL; fault |
+| `LoadedImage.FilePath == NULL` | read it, fault on address 0 |
+| `AllocatePages(AllocateAddress, 0x102000)` → some other address | write to `0x102000`, unmapped |
+| `GetMemoryMap` claiming 0–4 GiB usable | allocate into the gap, fault |
+| `DescriptorSize = 48` | walk off the end of the map |
+
+None of these is a typo. Each is a field or an argument that was *accepted and
+ignored*, which is the failure mode a test cannot see when the test's
+expectation came from the same place as the bug. The distinction the tests
+draw is worth naming: a real image that stops because it wants a BCD store
+this harness does not have is behaving correctly; a real image that faults on
+a pointer the harness supplied is a defect here. The second is asserted
+against, the first is not.
+
 ## keystone hangs on repeated assembly
 
 `pebuild.build()` is safe to call in a test suite; `tests/` assembles do it

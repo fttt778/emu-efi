@@ -22,6 +22,12 @@ were each checked against a passing test.
   emulator is built from and the tests check.
 * Disassemble and name the firmware calls in existing code (`disasm`).
 * Generate a C header matching the modelled surface (`cheader`).
+* Run a real firmware binary far enough to see what it asks for, if you pass
+  `--firmware` to `run` or `honour_image_base=True` to `Emulator`. Real images
+  are linked at `0x10000000` and up, so they need the layout placed where they
+  asked to be.
+* Check the catalogue against the EDK2 headers (`tests/speccheck.py`), which
+  computes layouts from the C declarations instead of trusting `api.py`.
 
 **Cannot:**
 
@@ -31,7 +37,9 @@ were each checked against a passing test.
   enumeration beyond what a device path node names.
 * Model Secure Boot, TPM, or capsule updates. Those runtime services return
   `EFI_UNSUPPORTED` by design.
-* Run a real firmware binary or boot a real OS.
+* Boot a real OS. A real binary runs until it wants something this harness does
+  not model -- a BCD store, a block device, a protocol that is not here -- and
+  stops there. That is the intended stopping point, not a bug to chase.
 
 The emulator executes *your* code against *fake* firmware. It is for testing
 protocol sequences, not for validating a boot chain end to end.
@@ -48,6 +56,7 @@ python -m emuefi api struct EFI_TIME
 python -m emuefi disasm 4889d0488b4040ff5008c3
 python -m emuefi inspect some.efi
 python -m emuefi run examples/hello.asm
+python -m emuefi run C:/Windows/Boot/EFI/bootmgfw.efi --firmware
 python -m emuefi header > uefi.h
 
 # 2. Python API. Same objects the CLI uses.

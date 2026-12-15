@@ -371,6 +371,12 @@ def cmd_run(args):
         return 2
     path = rest[0]
 
+    # ``--firmware`` opts into the layout a real firmware image needs: placed
+    # at the base it was linked for, with the harness's own regions moved out
+    # of the way. Without it the default compact layout stays in force, which
+    # is what an image built by ``uefi build`` expects.
+    firmware = "--firmware" in args
+
     volumes = []
     if "--volume" in args:
         from .volumes import FakeVolume
@@ -387,7 +393,11 @@ def cmd_run(args):
             _err("%s" % exc)
             return 1
 
-    emu = Emulator(image, volumes=volumes)
+    try:
+        emu = Emulator(image, volumes=volumes, honour_image_base=firmware)
+    except (OSError, ValueError) as exc:
+        _err("%s" % exc)
+        return 1
     emu.run()
 
     if "--json" in args:
