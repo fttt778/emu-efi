@@ -14,6 +14,7 @@ Assembler dialect notes, since they bite immediately:
 """
 
 from emuefi import Emulator, FakeVolume, pebuild
+from emuefi.constants import EFI_INVALID_PARAMETER, EFI_SUCCESS, EFI_UNSUPPORTED
 
 # OutputString's pointer sits at 0x08 in ConOut. RDX holds SystemTable at entry
 # but each print overwrites it with the string address, so the tests stash
@@ -33,7 +34,8 @@ SAVE_ST = """
 
 BS_EXIT = """
     mov rax, [rdx+0x60]
-    mov ecx, {code}
+    mov ecx, 0x1000
+    mov edx, {code}
     call qword ptr [rax+0xd8]
 """
 
@@ -98,6 +100,124 @@ def test_exit_zero():
 def test_plain_ret_is_not_an_exit():
     emu = run_hello("x")
     assert emu.exit_code is None
+    assert emu.return_value == 0
+
+
+def test_return_value_is_what_rax_held_at_the_halt_address():
+    """A `ret` from efi_main returns EFI_STATUS in RAX.
+
+    ``exit_code`` is BS.Exit's second argument and is None when BS.Exit was
+    never called. Reading the return value from it made every C program look
+    like it had exited with "no status"; ``return_value`` is the RAX at halt.
+    """
+    emu = Emulator(pebuild.build("    mov rax, 3\n    ret\n")).run()
+    assert emu.returned
+    assert emu.exit_code is None
+    assert emu.return_value == 3
+
+
+def test_bs_exit_reads_the_status_argument_not_the_handle():
+    """BS.Exit(ImageHandle, ExitStatus, ExitDataSize, ExitData): arg 2 is the
+    status. Reading arg 1 reported the image handle as the program's result."""
+    image = pebuild.build(BS_EXIT.format(code=7) + "\n    ret\n")
+    emu = Emulator(image).run()
+    assert emu.exit_code == 7, "got 0x%x" % emu.exit_code
+
+
+# -------------------------------------------------------- ExitBootServices
+def _exit_boot_services_guest(mapkey_asm):
+    """GetMemoryMap into a real buffer, then ExitBootServices with mapkey_asm."""
+    return pebuild.build("""
+        sub rsp, 0x58
+        mov r12, rdx
+        # AllocatePool(0, 0x2000, &buf)
+        mov rax, [r12+0x60]
+        xor ecx, ecx
+        mov edx, 0x2000
+        lea r8, [rsp+0x20]
+        call qword ptr [rax+0x40]
+        mov rax, [r12+0x60]
+        mov qword ptr [rsp+0x30], 0x2000
+        mov rcx, [rsp+0x20]
+        mov [rsp+0x28], rcx              # Map
+        lea rcx, [rsp+0x30]              # &MapSize
+        mov rdx, [rsp+0x28]
+        lea r8, [rsp+0x38]               # &MapKey
+        lea r9, [rsp+0x40]               # &DescSize
+        lea r10, [rsp+0x48]              # &DescVersion
+        mov [rsp+0x50], r10
+        call qword ptr [rax+0x38]
+        mov rax, [r12+0x60]
+        mov rcx, 0x1000
+        %s
+        call qword ptr [rax+0xe8]
+        add rsp, 0x58
+        ret
+    """ % mapkey_asm)
+
+
+def test_exit_boot_services_rejects_a_stale_map_key():
+    """Spec 7.4: MapKey must be the value from the most recent GetMemoryMap."""
+    emu = Emulator(_exit_boot_services_guest("mov rdx, 0xDEAD")).run()
+    assert emu.fault is None, emu.fault
+    assert emu.statuses_of("BS.ExitBootServices")[-1] == \
+        EFI_INVALID_PARAMETER
+    assert emu.boot_services_live is True
+    assert emu.exited is False
+
+
+def test_exit_boot_services_with_the_map_key_continues_running():
+    """ExitBootServices ends boot services, not the program.
+
+    It used to set ``exited`` and stop emulation at the next hook, which made
+    everything after the transition unreachable -- including the rule that
+    boot-services-only variables disappear.
+    """
+    emu = Emulator(_exit_boot_services_guest("mov rdx, [rsp+0x38]")).run()
+    assert emu.fault is None, emu.fault
+    assert emu.statuses_of("BS.ExitBootServices")[-1] == EFI_SUCCESS
+    assert emu.boot_services_live is False
+    assert emu.exited is False
+    assert emu.returned
+
+
+def test_boot_services_are_refused_after_exit_boot_services():
+    """A BS call after ExitBootServices answers EFI_UNSUPPORTED, visibly."""
+    asm = """
+        sub rsp, 0x38
+        mov r12, rdx
+        mov rax, [r12+0x60]
+        xor ecx, ecx
+        mov edx, 0x20
+        lea r8, [rsp+0x20]
+        call qword ptr [rax+0x40]
+        add rsp, 0x38
+        ret
+    """
+    emu = Emulator(pebuild.build(asm))
+    emu.boot_services_live = False
+    emu.run()
+    assert emu.fault is None, emu.fault
+    assert emu.statuses_of("BS.AllocatePool") == [EFI_UNSUPPORTED]
+    assert any("after ExitBootServices" in note for note in emu.notes)
+
+
+def test_runtime_services_still_work_after_exit_boot_services():
+    asm = """
+        sub rsp, 0x38
+        mov r12, rdx
+        mov rax, [r12+0x58]
+        lea rcx, [rsp+0x20]
+        xor rdx, rdx
+        call qword ptr [rax+0x18]
+        add rsp, 0x38
+        ret
+    """
+    emu = Emulator(pebuild.build(asm))
+    emu.boot_services_live = False
+    emu.run()
+    assert emu.fault is None, emu.fault
+    assert emu.statuses_of("RT.GetTime") == [EFI_SUCCESS]
 
 
 # ------------------------------------------------------------------ faults

@@ -168,6 +168,8 @@ The `uefi` command (or `python -m emuefi`) exposes the toolkit:
 | `uefi header [out.h]` | print / write the generated C header |
 | `uefi image app.efi disk.img` | wrap an app in a bootable FAT32 disk image |
 | `uefi drivers [DIR]` | static inventory of Windows kernel drivers |
+| `uefi drivers --survey [DIR]` | section-name and entropy statistics over every `.sys` |
+| `python tools/run_ovmf.py app.efi` | boot the FAT32 image on real OVMF firmware (QEMU) |
 
 Every command accepts `--json`. Every command works from a bare checkout with
 no install. `uefi run` also accepts a `.asm` source and assembles it first.
@@ -399,16 +401,24 @@ pip install -e ".[all]"
 pytest
 ```
 
-442 tests, about 10 seconds, no firmware images. Two groups are conditional and
-say so when they skip: the real-binary tests need EFI binaries on the host, and
-the C-header / C-build tests need a compiler. On a bare Linux CI runner both are
-present, so the full set runs.
+467 tests, about 14 seconds, no firmware images. Three groups are conditional
+and say so when they skip: the real-binary tests need EFI binaries on the host,
+the C-header / C-build tests need a compiler, and the OVMF boot tests need QEMU
+with its EDK2 firmware (`python tools/fetch_qemu.py`). On a bare Linux CI runner
+the first two are present, so those run there.
 
-Check whether a compiler was found:
+Check what is available:
 
 ```bash
-python tools/fetch_cc.py --check
+python tools/fetch_cc.py --check     # compiler for the C header/build tests
+python tools/run_ovmf.py --check     # QEMU + OVMF for the boot tests
 ```
+
+The OVMF tests boot an image built by `emuefi.fat32` on real EDK2 firmware and
+assert the application's output reaches the serial console. What they found --
+and what `uefi drivers --survey` found across 629 drivers on a Windows machine
+-- is written up in
+[`docs/05-ovmf-and-driver-survey.md`](docs/05-ovmf-and-driver-survey.md).
 
 One environment note that costs an afternoon if you hit it: Unicorn probes
 memory by triggering and catching access violations, and on Windows
@@ -436,6 +446,7 @@ real Linux kernel.
 | [`docs/02-real-binaries.md`](docs/02-real-binaries.md) | seven defects found by real EFI binaries |
 | [`docs/03-header-under-a-compiler.md`](docs/03-header-under-a-compiler.md) | the generated C header, compiled by gcc |
 | [`docs/04-local-linux.md`](docs/04-local-linux.md) | running the suite on a real Linux under QEMU |
+| [`docs/05-ovmf-and-driver-survey.md`](docs/05-ovmf-and-driver-survey.md) | booting the FAT32 image on real OVMF; the 629-driver section/entropy survey |
 
 ## Contributing
 

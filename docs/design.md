@@ -146,7 +146,7 @@ With `--firmware`, the stack, heap, shim and data regions move to
 |---|---|---|
 | `cli.py` | The `uefi` command line: `api`, `inspect`, `disasm`, `build`, `run`, `header`, `image`, `drivers`; `--json` on every command | `main()` |
 | `disasm.py` | Disassemble x86-64 and name firmware calls. A tiny register model tracks `SystemTable`, `BootServices`, `RuntimeServices`, `ConOut` and protocol pointers across instructions; when unsure it leaves the call unlabelled rather than guessing | `annotate()`, `describe()`, `parse_bytes()` |
-| `drivers.py` | Static Windows kernel-driver inventory: PE section shape, load order from the service database. Reads files only; loads nothing | `scan()`, `early_loaders()`, `report()` |
+| `drivers.py` | Static Windows kernel-driver inventory: PE section shape, load order from the service database, plus the population survey (section names, full/block entropy, imports). Reads files only; loads nothing | `scan()`, `early_loaders()`, `report()`, `survey()` |
 
 ### Dependency direction
 
@@ -253,11 +253,17 @@ pip install -e ".[all]"
 pytest
 ```
 
-442 tests, about ten seconds. Three are skipped when a struct has a flexible
-tail (nothing to measure). Two groups are conditional and say so when they
+467 tests, about 14 seconds. Three are skipped when a struct has a flexible
+tail (nothing to measure). Three groups are conditional and say so when they
 skip: the compiler tests need a C compiler (`EMUEFI_CC`, or `tools/fetch_cc.py`),
-and the real-binary tests need EFI binaries on the host (Windows, or
-`UEFI_SAMPLES`).
+the real-binary tests need EFI binaries on the host (Windows, or
+`UEFI_SAMPLES`), and the OVMF boot tests need QEMU with its EDK2 firmware
+(`tools/fetch_qemu.py`).
+
+The tests that boot real firmware live in `tests/test_ovmf.py` and drive
+`tools/run_ovmf.py`; `emuefi drivers --survey` is the population view of the
+driver analyser. Both are described in
+[`docs/05-ovmf-and-driver-survey.md`](05-ovmf-and-driver-survey.md).
 
 ## 6. Extending it
 
@@ -304,7 +310,8 @@ non-zero on failure, add it to the **Examples** step in
 3. [architecture.md](architecture.md) -- the traps that shaped it (ABI, shim,
    assembler dialect, GUIDs, the catalogue).
 4. The lessons: [01](01-ace-notes.md), [02](02-real-binaries.md),
-   [03](03-header-under-a-compiler.md), [04](04-local-linux.md).
+   [03](03-header-under-a-compiler.md), [04](04-local-linux.md),
+   [05](05-ovmf-and-driver-survey.md).
 5. Tests, in this order: `test_api_catalog.py` -> `test_emulator.py` ->
    `test_real_images.py`. Each opens with a paragraph saying what defect it
    exists to catch.

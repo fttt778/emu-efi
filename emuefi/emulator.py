@@ -330,6 +330,11 @@ class Emulator:
         See that constant for why this is not the default.
         """
         self.pe = image if isinstance(image, PEImage) else _load_pe(image)
+        # The parser reads 32-bit images too (the inspector and the driver
+        # survey need that), but only x86-64 code can be executed here.
+        if self.pe.machine != 0x8664:
+            raise ValueError("the emulator runs x86-64 only; this image is "
+                             "machine=0x%04x" % self.pe.machine)
         self.efi_path = self.pe.source
 
         self.layout = self._resolve_layout(layout, honour_image_base)
@@ -389,6 +394,18 @@ class Emulator:
         self.virtual_mode = False
         self.exit_code = None
         self.exited = False
+        #: True until ExitBootServices succeeds. After that only Runtime
+        #: Services remain; a call into anything else is answered with
+        #: EFI_UNSUPPORTED and noted, instead of silently working.
+        self.boot_services_live = True
+        #: The MapKey GetMemoryMap last handed out. ExitBootServices must be
+        #: called with this value (spec 7.4); anything else is stale.
+        self.map_key = 1
+        #: What the entry point left in RAX when it returned normally (the
+        #: ``ret`` path, as opposed to ``BS.Exit``). None until a run ends at
+        #: the halt address; distinct from ``exit_code``, which is the status
+        #: passed to ``BS.Exit`` and is None when the guest never called it.
+        self.return_value = None
         self.fault = None
         self.hooks_called = 0
         self.max_instructions = int(max_instructions)
@@ -1082,6 +1099,15 @@ class Emulator:
             return
         name, handler = entry
         self.hooks_called += 1
+        # After ExitBootServices the firmware's boot services are gone. A guest
+        # that calls one anyway is misusing the interface; answering
+        # EFI_UNSUPPORTED -- without running the handler -- makes that visible
+        # in the trace rather than letting it look like a normal call.
+        if not self.boot_services_live and not name.startswith("RT."):
+            self.note("%s called after ExitBootServices" % name)
+            self.trace.append((name, C.EFI_UNSUPPORTED))
+            uc.reg_write(UC_X86_REG_RAX, C.EFI_UNSUPPORTED)
+            return
         try:
             status = handler(uc)
         except Exception as exc:                      # noqa: BLE001
@@ -1131,6 +1157,8 @@ class Emulator:
             if self.fault is None:
                 self.fault = "%s: %s" % (type(exc).__name__, exc)
         self.returned = (uc.reg_read(UC_X86_REG_RIP) == halt)
+        if self.returned:
+            self.return_value = uc.reg_read(UC_X86_REG_RAX)
         if not self.returned and self.fault is None and not self.exited:
             self.fault = ("execution left the program without reaching the "
                           "halt address (rip=0x%x)"
@@ -1424,7 +1452,7 @@ class Emulator:
             self.write_u8(map_p + offset + rest, 0)
 
         self.write_u64(size_p, needed)
-        self.write_u64(key_p, 1)
+        self.write_u64(key_p, self.map_key)
         self.write_u64(desc_size_p, desc_size)
         self.write_u32(desc_ver_p, 1)
         return C.EFI_SUCCESS
@@ -1876,7 +1904,7 @@ class Emulator:
         # A variable only exists if it is not boot-services-only while we are
         # already past ExitBootServices. Before that point everything is
         # readable, which is where a bootloader actually reads.
-        if entry is None or (self.exited and not
+        if entry is None or (not self.boot_services_live and not
                              (entry[0] & C.EFI_VARIABLE_RUNTIME_ACCESS)):
             return C.EFI_NOT_FOUND
 
@@ -2106,14 +2134,29 @@ class Emulator:
         return C.EFI_SUCCESS
 
     def h_exit(self, uc):
-        self.exit_code = self._arg(uc, 1)
+        # BS.Exit(ImageHandle, ExitStatus, ExitDataSize, ExitData). The status
+        # is argument 2; argument 1 is the image handle, and reading it as the
+        # exit status reported a handle number as the program's result.
+        self.exit_code = self._arg(uc, 2)
         self.exited = True
         return C.EFI_SUCCESS
 
     def h_exit_boot_services(self, uc):
-        self.note("ExitBootServices(image=0x%x, mapkey=0x%x)"
-                  % (self._arg(uc, 1), self._arg(uc, 2)))
-        self.exited = True
+        image = self._arg(uc, 1)
+        mapkey = self._arg(uc, 2)
+        self.note("ExitBootServices(image=0x%x, mapkey=0x%x)" % (image, mapkey))
+        # Spec 7.4: MapKey must be the value from the most recent
+        # GetMemoryMap. A stale key means the map changed under the caller --
+        # a real bootloader retries GetMemoryMap and tries again.
+        if mapkey != self.map_key:
+            self.note("ExitBootServices rejected: stale MapKey 0x%x, "
+                      "GetMemoryMap returned 0x%x" % (mapkey, self.map_key))
+            return C.EFI_INVALID_PARAMETER
+        # ExitBootServices ends the boot-services phase, not the program: the
+        # guest keeps running and is expected to use Runtime Services only.
+        # Stopping the run here made everything after the transition
+        # unreachable -- including the boot-services-only variable rule.
+        self.boot_services_live = False
         return C.EFI_SUCCESS
 
     # ============================================================== graphics

@@ -14,6 +14,7 @@ They are numbered in the order they were written, not in order of importance.
 | [02-real-binaries.md](02-real-binaries.md) | Seven defects found by running Windows' own EFI binaries against the fake firmware | Before trusting any test that was written against the emulator |
 | [03-header-under-a-compiler.md](03-header-under-a-compiler.md) | The generated C header, compiled by gcc instead of only parsed | Before touching `cheader.py` or `cbuild.py` |
 | [04-local-linux.md](04-local-linux.md) | Running the suite on a real Linux under QEMU, from Windows | You need to exercise the ELF link path locally |
+| [05-ovmf-and-driver-survey.md](05-ovmf-and-driver-survey.md) | Booting the FAT32 images on real OVMF firmware, and the section/entropy survey of 629 drivers | Before changing `fat32.py` or `drivers.py`, or when curious what a real machine's drivers look like |
 
 ## The one rule
 
@@ -33,6 +34,8 @@ was not more tests; it was four things from outside:
 | Real EFI binaries | what the fake firmware actually does | [02](02-real-binaries.md) |
 | gcc | the generated C header | [03](03-header-under-a-compiler.md) |
 | A real Linux kernel | the FAT32 writer | [04](04-local-linux.md) |
+| Real OVMF firmware | that the FAT32 image actually boots | [05](05-ovmf-and-driver-survey.md) |
+| 629 drivers on a real machine | what "unusual section" and "high entropy" actually mean | [05](05-ovmf-and-driver-survey.md) |
 
 ## Where the project came from
 

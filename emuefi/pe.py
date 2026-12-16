@@ -82,16 +82,27 @@ class PEImage:
         self.timestamp = _timestamp
         self.optional_header_size = opt_size
 
-        if self.machine != 0x8664:
-            raise ValueError("not an x64 image: machine=0x%04x" % self.machine)
-
+        # Both PE32 (0x10B, 32-bit) and PE32+ (0x20B, 64-bit) are parsed. The
+        # emulator only executes x86-64, but the inspector and the driver
+        # survey read 32-bit drivers too -- refusing to parse them turned two
+        # files on a stock machine into "unreadable" for no good reason.
+        # Field offsets after the optional header differ between the two
+        # formats: ImageBase is 4 bytes at 0x1C in PE32 and 8 bytes at 0x18
+        # in PE32+, and the data directories start at 0x60 vs 0x70.
         opt = coff + 20
-        magic = struct.unpack_from("<H", self.data, opt)[0]
-        if magic != 0x20B:
-            raise ValueError("not PE32+: magic=0x%04x" % magic)
+        self.magic = struct.unpack_from("<H", self.data, opt)[0]
+        if self.magic not in (0x10B, 0x20B):
+            raise ValueError("not a PE32/PE32+ optional header: magic=0x%04x"
+                             % self.magic)
+        self.is_64bit = self.magic == 0x20B
 
         self.entry = struct.unpack_from("<I", self.data, opt + 16)[0]
-        self.image_base = struct.unpack_from("<Q", self.data, opt + 24)[0]
+        if self.is_64bit:
+            self.image_base = struct.unpack_from("<Q", self.data, opt + 24)[0]
+            rva_count_at, dirs_at = opt + 108, opt + 112
+        else:
+            self.image_base = struct.unpack_from("<I", self.data, opt + 28)[0]
+            rva_count_at, dirs_at = opt + 92, opt + 96
         self.section_alignment = struct.unpack_from("<I", self.data, opt + 32)[0]
         self.file_alignment = struct.unpack_from("<I", self.data, opt + 36)[0]
         self.size_of_image = struct.unpack_from("<I", self.data, opt + 56)[0]
@@ -99,13 +110,18 @@ class PEImage:
         self.subsystem = struct.unpack_from("<H", self.data, opt + 68)[0]
         self.dll_characteristics = struct.unpack_from("<H", self.data, opt + 70)[0]
         # NumberOfRvaAndSizes, then the data directories. The relocation
-        # directory is entry 5 (IMAGE_DIRECTORY_ENTRY_BASERELOC).
+        # directory is entry 5 (IMAGE_DIRECTORY_ENTRY_BASERELOC) and the
+        # import directory is entry 1 (IMAGE_DIRECTORY_ENTRY_IMPORT).
         self.number_of_rva_and_sizes = struct.unpack_from(
-            "<I", self.data, opt + 108)[0]
+            "<I", self.data, rva_count_at)[0]
         self.reloc_rva, self.reloc_size = (0, 0)
+        self.import_rva, self.import_size = (0, 0)
         if self.number_of_rva_and_sizes > 5:
             self.reloc_rva, self.reloc_size = struct.unpack_from(
-                "<II", self.data, opt + 112 + 5 * 8)
+                "<II", self.data, dirs_at + 5 * 8)
+        if self.number_of_rva_and_sizes > 1:
+            self.import_rva, self.import_size = struct.unpack_from(
+                "<II", self.data, dirs_at + 1 * 8)
 
         # EFI application = 10 (IMAGE_SUBSYSTEM_EFI_APPLICATION)
         self.is_efi_app = self.subsystem == 10
@@ -125,6 +141,43 @@ class PEImage:
     def entry_address(self):
         """Absolute virtual address of the entry point."""
         return self.image_base + self.entry
+
+    def offset_for_rva(self, rva):
+        """File offset of ``rva``, or ``None`` when no section covers it."""
+        for s in self.sections:
+            if s.vaddr <= rva < s.vaddr + max(s.vsize, s.raw_size):
+                offset = s.raw_off + (rva - s.vaddr)
+                if offset < len(self.data):
+                    return offset
+        return None
+
+    def imports(self):
+        """Names of the DLLs in the import directory, lower-cased.
+
+        ``IMAGE_IMPORT_DESCRIPTOR`` is five DWORDs; the array ends at the first
+        descriptor whose ``Name`` RVA is zero. EFI applications have no import
+        directory at all, which returns an empty list rather than an error.
+        """
+        if not self.import_rva or not self.import_size:
+            return []
+        offset = self.offset_for_rva(self.import_rva)
+        if offset is None:
+            return []
+        names = []
+        while offset + 20 <= len(self.data):
+            _oft, _stamp, _fwd, name_rva, _ft = struct.unpack_from(
+                "<IIIII", self.data, offset)
+            if name_rva == 0:
+                break
+            name_at = self.offset_for_rva(name_rva)
+            if name_at is None:
+                break
+            end = self.data.find(b"\x00", name_at, name_at + 256)
+            if end < 0:
+                break
+            names.append(self.data[name_at:end].decode("ascii", "replace").lower())
+            offset += 20
+        return names
 
     def section_for_rva(self, rva):
         for s in self.sections:

@@ -138,6 +138,10 @@ def test_the_built_program_runs_on_the_fake_firmware():
     # The program returns 0 only if its own checks passed.
     assert "header ok" in emu.screen, emu.screen
     assert "second line" in emu.screen, emu.screen
+    # A plain `ret` from efi_main leaves the EFI_STATUS in RAX; it is reported
+    # separately from BS.Exit's status, which this program never calls.
+    assert emu.return_value == 0, emu.return_value
+    assert emu.exit_code is None
 
 
 @requires_cc
@@ -227,9 +231,12 @@ def test_a_broken_header_would_stop_the_build():
         contents = image.read_bytes()
 
     # It compiles, but it must report the mismatch at run time -- which is what
-    # makes the assertion in the real test meaningful.
+    # makes the assertion in the real test meaningful. The C program returns
+    # from efi_main (a `ret`), so its result is in RAX at the halt address:
+    # emu.return_value, not emu.exit_code, which is only set by BS.Exit.
     emu = Emulator(contents, max_instructions=2_000_000).run()
-    assert emu.exit_code != 0, (
+    assert emu.return_value is not None
+    assert emu.return_value != 0, (
         "the mutated program returned success, so its self-check is not "
         "actually checking anything")
 

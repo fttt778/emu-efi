@@ -366,7 +366,7 @@ def test_get_variable_hides_bootservice_only_after_exit_boot_services(emu):
     assert emu._call_rt(emu.h_rt_get_variable, name_p, guid_p, 0, size_p,
                         emu.alloc(32)) == C.EFI_SUCCESS
 
-    emu.exited = True                       # ExitBootServices has happened
+    emu.boot_services_live = False          # ExitBootServices has happened
     emu.write_u64(size_p, 32)
     assert emu._call_rt(emu.h_rt_get_variable, name_p, guid_p, 0, size_p,
                         emu.alloc(32)) == C.EFI_NOT_FOUND

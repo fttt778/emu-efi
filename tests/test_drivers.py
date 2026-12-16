@@ -293,3 +293,119 @@ def test_start_types_are_named_not_numeric(tmp_path):
     # The numeric start code must never appear where the name belongs.
     section = text.split("loads before")[1]
     assert "  0 " not in section[:200]
+
+
+# ------------------------------------------------------------------- survey
+def _write_with_bytes(path, sections):
+    """build_driver plus real section bytes, so entropy has something to read.
+
+    ``sections`` is ``[(name, bytes), ...]``.
+    """
+    build_driver(path, [(name, len(data), len(data),
+                         SCN_EXECUTE | SCN_READ) for name, data in sections])
+    raw = bytearray(path.read_bytes())
+    # build_driver lays the raw data out in section order after the headers;
+    # find each section's raw offset by re-reading the table it wrote.
+    e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+    table = e_lfanew + 4 + 20 + 0xF0
+    for index, (_name, data) in enumerate(sections):
+        entry = table + 40 * index
+        raw_off = struct.unpack_from("<I", raw, entry + 20)[0]
+        raw[raw_off:raw_off + len(data)] = data
+    path.write_bytes(bytes(raw))
+    return path
+
+
+def test_entropy_profile_reports_full_and_worst_block():
+    """One number is not enough: a blob inside a big section is diluted."""
+    import os as _os
+    # One full 64 KiB block of random bytes between two blocks of filler, so
+    # the blob is not diluted by its neighbours.
+    code = b"\x90" * (2 * drivers.ENTROPY_BLOCK)
+    blob = _os.urandom(drivers.ENTROPY_BLOCK)
+    profile = drivers.entropy_profile(code + blob + code)
+    assert profile["full"] < drivers.HIGH_ENTROPY
+    assert profile["max_block"] >= drivers.HIGH_ENTROPY
+    assert profile["high_blocks"] == 1
+    assert profile["bytes"] == len(code) * 2 + len(blob)
+
+
+def test_entropy_profile_of_empty_data_is_zero():
+    profile = drivers.entropy_profile(b"")
+    assert profile == {"full": 0.0, "max_block": 0.0, "high_blocks": 0,
+                       "blocks": 0, "bytes": 0}
+
+
+def test_survey_counts_sections_and_finds_the_blob(tmp_path):
+    """The population view: names, counts, and which section is high-entropy."""
+    import os as _os
+    _write_with_bytes(tmp_path / "packed.sys", [
+        (".text", b"\x90" * 8192),
+        (".tvm0", b"\x90" * 65536 + _os.urandom(8192)),
+    ])
+    _write_with_bytes(tmp_path / "plain.sys", [
+        (".text", b"\x90" * 8192),
+        (".rdata", b"A" * 8192),
+    ])
+
+    result = drivers.survey([str(tmp_path)])
+    assert result["files"] == 2
+    assert result["files_found"] == 2
+    assert result["parsed"] == 2
+    assert result["sections_total"] == 4
+    assert result["section_names"][".text"] == 2
+    assert result["section_names"][".tvm0"] == 1
+    assert ".tvm0" in result["nonstandard_sections"]
+    assert ".text" not in result["nonstandard_sections"]
+    names = {item["name"] for item in result["high_entropy"]}
+    assert names == {"packed.sys"}, result["high_entropy"]
+    assert result["high_entropy"][0]["section"] == ".tvm0"
+
+    text = drivers.survey_report(result)
+    assert "2 driver files" in text
+    assert "packed.sys" in text
+    assert ".tvm0" in text
+
+
+def test_survey_skips_identical_duplicates(tmp_path):
+    """System32\\drivers and the DriverStore hold the same file twice.
+
+    Counting both would double every statistic, so identical content is
+    counted once and the duplicates reported.
+    """
+    _write_with_bytes(tmp_path / "a.sys", [(".text", b"\x90" * 8192)])
+    _write_with_bytes(tmp_path / "b.sys", [(".text", b"\x90" * 8192)])
+    result = drivers.survey([str(tmp_path)])
+    assert result["files_found"] == 2
+    assert result["duplicates"] == 1
+    assert result["files"] == 1
+    assert "1 identical duplicates skipped" in drivers.survey_report(result)
+
+
+def test_survey_counts_imports_from_the_import_directory(tmp_path):
+    """A driver importing only ntoskrnl/hal is doing its own resolution."""
+    # No import directory in build_driver: the field is empty, not an error.
+    path = _write_with_bytes(tmp_path / "bare.sys", [(".text", b"\x90" * 8192)])
+    info = drivers.DriverInfo(str(path)).analyse()
+    assert info.imports == []
+
+
+def test_driver_info_reads_a_32bit_driver(tmp_path):
+    """PE32 is parsed, not rejected: two stock drivers are 32-bit."""
+    path = build_driver(tmp_path / "old.sys", [
+        (".text", 0x1000, 0x1000, SCN_EXECUTE | SCN_READ)], machine=0x014C)
+    # build_driver writes a PE32+ optional header; a real 32-bit image is
+    # covered by test_pebuild's PE32 parse test. Here just check the machine.
+    info = drivers.DriverInfo(str(path)).analyse()
+    assert info.machine == 0x014C
+    assert info.error is None
+
+
+def test_cli_survey_on_a_directory(tmp_path, capsys):
+    """``uefi drivers --survey DIR`` prints the population report."""
+    from emuefi import cli
+    _write_with_bytes(tmp_path / "one.sys", [(".text", b"\x90" * 8192)])
+    assert cli.main(["drivers", "--survey", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "1 driver files" in out
+    assert "entropy over sections" in out

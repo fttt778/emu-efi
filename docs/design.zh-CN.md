@@ -137,7 +137,7 @@ sequenceDiagram
 |---|---|---|
 | `cli.py` | `uefi` 命令行：`api`、`inspect`、`disasm`、`build`、`run`、`header`、`image`、`drivers`；每条命令都支持 `--json` | `main()` |
 | `disasm.py` | 反汇编 x86-64 并标注固件调用。一个很小的寄存器模型跨指令跟踪 `SystemTable`、`BootServices`、`RuntimeServices`、`ConOut` 和协议指针；拿不准时留空，不猜 | `annotate()`、`describe()`、`parse_bytes()` |
-| `drivers.py` | 静态清点 Windows 内核驱动：PE 节形状、从服务数据库读加载顺序。只读文件，不加载任何东西 | `scan()`、`early_loaders()`、`report()` |
+| `drivers.py` | 静态清点 Windows 内核驱动：PE 节形状、从服务数据库读加载顺序，以及总体普查（节名、整节/分块熵、导入表）。只读文件，不加载任何东西 | `scan()`、`early_loaders()`、`report()`、`survey()` |
 
 ### 依赖方向
 
@@ -232,10 +232,14 @@ pip install -e ".[all]"
 pytest
 ```
 
-442 个测试，约 10 秒。3 个在有柔性尾的结构体上跳过（没有可测的固定大小）。
-两组是有条件的，跳过时会说明原因：编译器测试需要 C 编译器（`EMUEFI_CC`，或
+467 个测试，约 14 秒。3 个在有柔性尾的结构体上跳过（没有可测的固定大小）。
+三组是有条件的，跳过时会说明原因：编译器测试需要 C 编译器（`EMUEFI_CC`，或
 `tools/fetch_cc.py`），真实二进制测试需要本机有 EFI 文件（Windows，或
-`UEFI_SAMPLES`）。
+`UEFI_SAMPLES`），OVMF 启动测试需要带 EDK2 固件的 QEMU（`tools/fetch_qemu.py`）。
+
+真固件启动测试在 `tests/test_ovmf.py`，驱动 `tools/run_ovmf.py`；
+`emuefi drivers --survey` 是驱动分析器的总体视图。两者都记录在
+[`docs/05-ovmf-and-driver-survey.md`](05-ovmf-and-driver-survey.md)。
 
 ## 6. 怎么扩展
 
@@ -276,7 +280,8 @@ pytest
 3. [architecture.md](architecture.md)——塑造了设计的那些坑（ABI、shim、汇编方言、
    GUID、目录）。
 4. 教训： [01](01-ace-notes.md)、[02](02-real-binaries.md)、
-   [03](03-header-under-a-compiler.md)、[04](04-local-linux.md)。
+   [03](03-header-under-a-compiler.md)、[04](04-local-linux.md)、
+   [05](05-ovmf-and-driver-survey.md)。
 5. 测试，按这个顺序：`test_api_catalog.py` → `test_emulator.py` →
    `test_real_images.py`。每个文件开头都有一段说明它是为抓哪个缺陷而写的。
 6. [`AGENT.md`](../AGENT.md)——如果你要把仓库交给一个 agent。

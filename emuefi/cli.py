@@ -54,6 +54,8 @@ commands:
         image EFI OUT.img --label NAME
   drivers [DIR]          describe a system's kernel drivers
         drivers --verbose          every file, not just the interesting ones
+        drivers --survey [DIR]     section/entropy statistics over DIR
+                                   (default: System32\\drivers + DriverStore)
         drivers --json             machine-readable
 
 options for every command:
@@ -585,6 +587,27 @@ def cmd_drivers(args):
     directory = rest[0] if rest else None
     as_json = "--json" in args
     verbose = "--verbose" in args or "-v" in args
+
+    if "--survey" in args:
+        result = drivers.survey([directory] if directory else None)
+        if as_json:
+            return _json({
+                "files_found": result["files_found"],
+                "duplicates": result["duplicates"],
+                "files": result["files"],
+                "parsed": result["parsed"],
+                "errors": result["errors"],
+                "sections_total": result["sections_total"],
+                "section_names": result["section_names"],
+                "nonstandard_sections": result["nonstandard_sections"],
+                "sections_measured": result["sections_measured"],
+                "entropy_median": result["entropy_median"],
+                "entropy_max": result["entropy_max"],
+                "high_entropy": result["high_entropy"],
+                "imports_nt_only": result["imports_nt_only"],
+            })
+        _out(drivers.survey_report(result))
+        return 0
 
     found = drivers.scan(directory)
     services = drivers.service_start_types()

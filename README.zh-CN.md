@@ -164,6 +164,8 @@ arrows move   q quits
 | `uefi header [out.h]` | 打印 / 写出生成的 C 头文件 |
 | `uefi image app.efi disk.img` | 把应用包进可启动的 FAT32 磁盘镜像 |
 | `uefi drivers [DIR]` | 静态清点 Windows 内核驱动 |
+| `uefi drivers --survey [DIR]` | 对每个 `.sys` 做节名与熵的统计普查 |
+| `python tools/run_ovmf.py app.efi` | 在真 OVMF 固件（QEMU）上启动这个 FAT32 镜像 |
 
 每条命令都接受 `--json`，都能从裸源码目录直接运行。`uefi run` 也可以直接给
 一个 `.asm` 源文件，它会先汇编。
@@ -375,15 +377,22 @@ pip install -e ".[all]"
 pytest
 ```
 
-442 个测试，约 10 秒，不需要固件镜像。两组是有条件的，跳过时会说明原因：真实
-二进制测试需要本机有 EFI 文件，C 头文件 / C 构建测试需要编译器。裸的 Linux CI
-runner 两者都有，所以整套会跑满。
+467 个测试，约 14 秒，不需要固件镜像。三组是有条件的，跳过时会说明原因：真实
+二进制测试需要本机有 EFI 文件，C 头文件 / C 构建测试需要编译器，OVMF 启动测试
+需要带 EDK2 固件的 QEMU（`python tools/fetch_qemu.py`）。裸的 Linux CI runner
+前两组都有，所以它们会跑。
 
-编译器自检：
+环境自检：
 
 ```bash
-python tools/fetch_cc.py --check   # 报告有没有编译器、C 检查会不会被跳过
+python tools/fetch_cc.py --check     # C 头文件 / 构建测试用的编译器
+python tools/run_ovmf.py --check     # 启动测试用的 QEMU + OVMF
 ```
+
+OVMF 测试把 `emuefi.fat32` 构建的镜像放到真 EDK2 固件上启动，断言应用的输出
+出现在串口控制台。它发现了什么——以及 `uefi drivers --survey` 在一台 Windows
+机器的 629 个驱动上发现了什么——写在
+[`docs/05-ovmf-and-driver-survey.md`](docs/05-ovmf-and-driver-survey.md)。
 
 一条会浪费一下午的环境笔记：Unicorn 靠触发并捕获访问违例来探测内存，而在
 Windows 上 `faulthandler` 安装的**向量化**异常处理器会抢在 Unicorn 之前运行，
@@ -408,6 +417,7 @@ Windows 自带的 EFI 二进制、gcc、一个真实的 Linux 内核。
 | [`docs/02-real-binaries.md`](docs/02-real-binaries.md) | 真实 EFI 二进制找出的七个缺陷 |
 | [`docs/03-header-under-a-compiler.md`](docs/03-header-under-a-compiler.md) | 生成的 C 头文件，被 gcc 编译 |
 | [`docs/04-local-linux.md`](docs/04-local-linux.md) | 在 QEMU 里的真实 Linux 上跑测试套件 |
+| [`docs/05-ovmf-and-driver-survey.md`](docs/05-ovmf-and-driver-survey.md) | 在真 OVMF 上启动 FAT32 镜像；629 个驱动的节/熵普查 |
 
 ## 贡献
 
