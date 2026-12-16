@@ -167,12 +167,42 @@ def test_the_build_is_reproducible():
     Not a property of the header as such, but of the whole path: a build that
     varies would mean something time- or path-dependent leaked into the output,
     and then a failing test could not be reproduced from its inputs.
+
+    The sleep is the point. A PE header carries TimeDateStamp and ld fills it
+    with the current time, so a plain back-to-back pair of builds *usually*
+    lands in the same second and agrees -- which is how this test passed for
+    months while the output was not reproducible at all. Crossing a second
+    boundary makes the defect visible every time instead of one run in a few
+    hundred. It was CI's Windows 3.9 job that happened to cross one.
     """
+    import time
+
     with tempfile.TemporaryDirectory(prefix="emuefi-c1-") as first, \
             tempfile.TemporaryDirectory(prefix="emuefi-c2-") as second:
         one = build(first).read_bytes()
+        time.sleep(1.1)
         two = build(second).read_bytes()
     assert one == two
+
+
+@requires_cc
+def test_the_image_carries_no_build_timestamp():
+    """TimeDateStamp must be zero: it is the one field that cannot be
+    reproducible by construction.
+
+    Checked directly as well as through the byte comparison, because the byte
+    comparison needs a second boundary to be crossed to fail.
+    """
+    import struct
+
+    with tempfile.TemporaryDirectory(prefix="emuefi-c-ts-") as directory:
+        image = build(directory).read_bytes()
+    e_lfanew = struct.unpack_from("<I", image, 0x3C)[0]
+    coff = e_lfanew + 4
+    timestamp = struct.unpack_from("<I", image, coff + 4)[0]
+    assert timestamp == 0, (
+        "PE TimeDateStamp is 0x%08x, not zero; two builds a second apart will "
+        "differ" % timestamp)
 
 
 def test_a_broken_header_would_stop_the_build():

@@ -56,6 +56,12 @@ LINK_FLAGS_MINGW = (
     "-Wl,--image-base,0x100000",
     "-Wl,--section-alignment,0x1000",
     "-Wl,--file-alignment,0x200",
+    # A PE header carries a build timestamp. ld writes the current time into
+    # TimeDateStamp, so two builds of the same source a second apart differ at
+    # offset 0x88 and the output is not reproducible. Zero is a legal value --
+    # it means "no timestamp" -- and makes the same input produce the same
+    # bytes.
+    "-Wl,--no-insert-timestamp",
 )
 
 #: ``IMAGE_BASE`` the PE header states, and the base the emulator's default
