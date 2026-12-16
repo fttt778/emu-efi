@@ -67,7 +67,7 @@ python -m emuefi run /path/to/bootmgfw.efi --firmware
 测试套件会运行本机 Windows 上找到的七个真实 EFI 二进制（找不到就跳过）。它
 们找出了 330 个测试都抓不到的接口缺陷，全都是同一种形状：**假固件填进去的
 字段是 0，或者收下的参数被忽略**。清单与每一条的影响见
-`docs/14-real-binaries.md`。
+`docs/02-real-binaries.md`。
 
 ## 用 C 写程序
 
@@ -95,7 +95,7 @@ GitHub 公布的 SHA-256 后解压到仓库旁边。不装东西，不改 PATH�
 
 头文件被三重验证：gcc 以 `-Wall -Wextra -Werror` 编译它；`sizeof`/`offsetof`
 逐字段与目录比对；再拿一个用它编译出来的程序跑假固件，断言它画在了自己要求
-的位置上。`docs/15-header-under-a-compiler.md` 记录了这条检查抓到了什么解析
+的位置上。`docs/03-header-under-a-compiler.md` 记录了这条检查抓到了什么解析
 器抓不到的东西——系统表的第一个成员是个不完整类型，pycparser 认为没问题，而
 任何消费者都用不了。
 
@@ -184,7 +184,7 @@ pip install -e .[all]
 pytest
 ```
 
-435 个测试，约 8 秒，不需要固件镜像。两组是有条件的，跳过时会说明原因：真实
+441 个测试，约 9 秒，不需要固件镜像。两组是有条件的，跳过时会说明原因：真实
 二进制测试需要本机有 EFI 文件，C 头文件测试需要编译器。裸的 Linux CI runner
 两者都有，所以整套会跑满。
 
@@ -202,6 +202,12 @@ Windows 上 `faulthandler` 安装的**向量化**异常处理器会抢在 Unicor
 为每次探测打印一整段 Python 栈。映射其实是成功的，但输出变得没法看。所以
 `pyproject.toml` 里传了 `-p no:faulthandler`。在 `conftest.py` 里调
 `faulthandler.disable()` **没用**，因为插件之后会重新装回来。
+
+## 文档
+
+`docs/README.md` 是索引。那里编号的几篇是**教训**——每一篇都记录了一次
+「外部的东西不同意这个项目」以及随后怎么改的：EDK2 头文件、Windows 自带
+的 EFI 二进制、gcc、一个真实的 Linux 内核。
 
 ## 许可
 

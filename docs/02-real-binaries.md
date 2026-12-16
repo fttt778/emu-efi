@@ -168,13 +168,6 @@ reported as `0x170` — a size that matches nothing. A guest calling
 Found by the header oracle, which is the only thing here that knows what a
 `EFI_BOOT_SERVICES` is supposed to contain.
 
-### The table did not fit its own claim
-
-`EFI_MEMORY_DESCRIPTOR` showed `DescriptorSize = 48` while writing descriptors
-at a 48-byte stride — consistent with itself, and wrong. This is the same
-failure mode as the GUIDs: a value checked only against its own use is not
-checked at all.
-
 ---
 
 ## What a real image still cannot do
@@ -206,9 +199,9 @@ correct place for it to stop.
 | protocol/GUID defects found by tests | 0 | 0 (they were found by reading) |
 | interface defects found by tests | 0 | 7 |
 
-The seven are the ones above. Every one of them was invisible to a green test
-suite, and every one of them would have bitten anyone who pointed this harness
-at an image it did not build itself.
+Every defect above was invisible to a green test suite, and every one of them
+would have bitten anyone who pointed this harness at an image it did not build
+itself.
 
 The lesson is in `docs/architecture.md`, and it has now been earned twice:
 

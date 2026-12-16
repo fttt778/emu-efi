@@ -74,7 +74,7 @@ Seven real binaries found on a normal Windows installation are exercised by the
 test suite when they are present, and skipped on any host that does not have
 them. They found seven interface defects that 330 tests written against the
 emulator could not, all of the same shape: a field the fake firmware filled in
-was zero, or an argument it accepted was ignored. `docs/14-real-binaries.md`
+was zero, or an argument it accepted was ignored. `docs/02-real-binaries.md`
 has the list and why each one mattered.
 
 ## Writing it in C
@@ -106,7 +106,7 @@ the repository. No installer, no PATH change.
 The header is verified three ways: gcc compiles it with `-Wall -Wextra -Werror`;
 `sizeof`/`offsetof` are compared field by field against the catalogue; and a
 program built from it is run against the emulator and asserted to draw where it
-asked to draw. `docs/15-header-under-a-compiler.md` explains what that caught
+asked to draw. `docs/03-header-under-a-compiler.md` explains what that caught
 which a parser could not -- a member of incomplete type, in the first member of
 the system table, that pycparser reported as fine and no consumer could use.
 
@@ -305,7 +305,7 @@ pip install -e .[build,test]
 pytest
 ```
 
-435 tests, about 8 seconds, no firmware images. Two groups are conditional and
+441 tests, about 9 seconds, no firmware images. Two groups are conditional and
 say so when they skip: the real-binary tests need EFI binaries on the host, and
 the C-header tests need a compiler. On a bare Linux CI runner both are present,
 so the full set runs.
@@ -317,6 +317,12 @@ traceback for each probe. The mapping still succeeds, but the output becomes
 unreadable. `pyproject.toml` therefore passes `-p no:faulthandler`. Calling
 `faulthandler.disable()` in a `conftest.py` does not work, because pytest
 re-installs the plugin afterwards.
+
+## Documentation
+
+`docs/README.md` is the index. The numbered files there are the lessons --
+each one an account of something outside this repository that disagreed with
+it: the EDK2 headers, Windows' own EFI binaries, gcc, a real Linux kernel.
 
 ## License
 

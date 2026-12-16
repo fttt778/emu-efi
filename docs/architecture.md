@@ -299,7 +299,7 @@ they say nothing about whether a guest can actually *use* what the firmware
 claims to offer.
 
 Two things were added for that, and between them they found seven defects that
-396 lines of tests written against the emulator did not. `docs/14-real-binaries.md`
+396 lines of tests written against the emulator did not. `docs/02-real-binaries.md`
 is the full account; the mechanism is what belongs here.
 
 **The headers as an oracle.** `tests/speccheck.py` reads the EDK2 declarations
