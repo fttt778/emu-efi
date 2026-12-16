@@ -46,6 +46,8 @@ include = ["emuefi*"]
 [tool.ruff]
 line-length = 88
 target-version = "py39"
+# tools/qemu is a downloaded toolchain (QEMU, 2.4 GB), not project source.
+exclude = ["tools/qemu"]
 
 [tool.ruff.lint]
 # Correctness and import hygiene, not style dogma.

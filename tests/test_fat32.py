@@ -251,3 +251,58 @@ def test_a_path_running_through_a_file_is_rejected():
 def test_an_empty_path_is_rejected():
     with pytest.raises(ValueError):
         fat32.build([fat32.Entry("", b"x")])
+
+
+# ------------------------------------------------- the two a real kernel found
+def test_a_subdirectory_starts_with_dot_and_dotdot():
+    """Linux refuses a directory whose link count is below 2.
+
+    ``fat_validate_dir`` in fs/fat/inode.c returns -EIO with "corrupted
+    directory (invalid entries)" for any directory that does not carry the
+    ``.`` and ``..`` entries those two links are counted from. The first
+    version of ``build`` wrote neither, so every subdirectory was rejected by
+    a real kernel -- while this project's own reader, which does not look,
+    reported the whole tree as fine.
+    """
+    image = fat32.build([fat32.Entry("DIR/F.BIN", b"x")])
+    fs = Fat32(image)
+    root = fs.listdir()
+    first = root["DIR"][1]
+    entries = fs.listdir(first)
+    assert "." in entries, "no . entry in a subdirectory"
+    assert ".." in entries, "no .. entry in a subdirectory"
+    # . points at the directory itself, .. at the root.
+    assert entries["."][1] == first
+    assert entries[".."][1] == fs.root_cluster
+
+
+def test_the_root_directory_has_no_dot_entries():
+    """The root has no name, so it must not carry . or .. either."""
+    image = fat32.build([fat32.Entry("F.BIN", b"x")])
+    fs = Fat32(image)
+    root = fs.listdir()
+    assert "." not in root
+    assert ".." not in root
+
+
+def test_a_large_explicit_size_does_not_truncate_the_fat():
+    """The FAT has to grow with the cluster count it is asked to describe.
+
+    When a caller passes ``total_sectors``, the cluster count is larger than
+    the file tree needs -- and the FAT sectors were still sized for the old
+    count, so the table was truncated and every cluster past its reach had a
+    zero entry. Linux's vfat driver reports that as an I/O error on the first
+    directory whose chain runs off the end; a reader that never consults the
+    FAT cannot see it.
+    """
+    entries = [fat32.Entry("F.BIN", bytes(range(256)) * 64)]
+    image = fat32.build(entries, total_sectors=200000)
+    fs = Fat32(image)
+    capacity = (fs.fat_sectors * fs.bytes_per_sector) // 4
+    data_start = fs.reserved_sectors + fs.num_fats * fs.fat_sectors
+    clusters = (fs.total_sectors - data_start) // fs.sectors_per_cluster
+    assert clusters + 2 <= capacity, (
+        "FAT holds %d entries but the volume has %d clusters"
+        % (capacity, clusters))
+    # And the file that was written still reads back.
+    assert fs.read("F.BIN") == bytes(range(256)) * 64

@@ -235,11 +235,27 @@ def build(entries, total_sectors=None, label="EMUEFI", oem="EMUEFI  "):
     total_clusters = max(needed + 8, MIN_CLUSTERS)
     fat_sectors = ((total_clusters + 2) * 4 + SECTOR - 1) // SECTOR
     data_start_sector = reserved_sectors + num_fats * fat_sectors
-    if total_sectors is None:
-        total_sectors = data_start_sector + total_clusters * sectors_per_cluster
-    else:
-        total_clusters = ((total_sectors - data_start_sector)
-                          // sectors_per_cluster)
+    if total_sectors is not None:
+        # A caller-supplied size makes the cluster count larger than ``needed``,
+        # and a larger cluster count needs a larger FAT. The first version
+        # recomputed ``total_clusters`` here without recomputing
+        # ``fat_sectors``, so the FAT was sized for the old count and the tail
+        # was silently truncated -- every cluster past the table's reach had a
+        # FAT entry of zero, which Linux's vfat driver reports as an I/O error
+        # on the first directory whose chain runs off the end. This project's
+        # own reader does not consult the FAT, so it saw nothing wrong.
+        #
+        # The two values depend on each other: more clusters need more FAT
+        # sectors, which moves the data area, which changes the cluster count.
+        # A few rounds converge; the loop stops as soon as it is stable.
+        for _ in range(16):
+            data_start_sector = reserved_sectors + num_fats * fat_sectors
+            total_clusters = ((total_sectors - data_start_sector)
+                              // sectors_per_cluster)
+            wanted_fat = ((total_clusters + 2) * 4 + SECTOR - 1) // SECTOR
+            if wanted_fat == fat_sectors:
+                break
+            fat_sectors = wanted_fat
     total_sectors = data_start_sector + total_clusters * sectors_per_cluster
 
     image = bytearray(total_sectors * SECTOR)
@@ -352,8 +368,20 @@ def build(entries, total_sectors=None, label="EMUEFI", oem="EMUEFI  "):
                                      file_clusters[id(value)], len(value.data))
         return bytes(body)
 
-    def write_dir(node, first, prefix=b""):
-        body = bytearray(prefix) + bytearray(render(node))
+    def write_dir(node, first, prefix=b"", parent_cluster=0):
+        # Every directory except the root starts with a ``.`` entry pointing at
+        # itself and a ``..`` entry pointing at its parent. Linux's
+        # ``fat_validate_dir`` refuses a directory whose link count is below 2,
+        # which is what those two entries are counted as, and reports it as
+        # "corrupted directory (invalid entries)" -- an I/O error on the first
+        # stat of any subdirectory. This project's own reader never looked, so
+        # the gap was invisible until a real kernel mounted the image.
+        dot = b""
+        if first != root_first:
+            dot = (_short_entry(".          ", ATTR_DIRECTORY, first, 0)
+                   + _short_entry("..         ", ATTR_DIRECTORY,
+                                  parent_cluster, 0))
+        body = bytearray(prefix) + bytearray(dot) + bytearray(render(node))
         if len(body) % SECTOR:
             body += b"\x00" * (SECTOR - len(body) % SECTOR)
         write_chain(first, bytes(body))
@@ -365,7 +393,7 @@ def build(entries, total_sectors=None, label="EMUEFI", oem="EMUEFI  "):
         # because nothing complains.
         for value in node.values():
             if isinstance(value, dict):
-                write_dir(value, dir_clusters[id(value)])
+                write_dir(value, dir_clusters[id(value)], parent_cluster=first)
             else:
                 write_chain(file_clusters[id(value)], value.data)
 
