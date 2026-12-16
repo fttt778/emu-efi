@@ -14,14 +14,13 @@ REM Two things about this file are load-bearing and were both bugs once:
 REM   * CRLF line endings. cmd.exe mis-parses a bare LF badly enough that the
 REM     script hangs with no output at all.
 REM   * ASCII only. A non-ASCII byte in a command line does not survive the
-REM     OEM code page, which is why the interpreter path is built from
-REM     %USERPROFILE% instead of being spelled out.
+REM     OEM code page, so no non-ASCII path is spelled out here.
 
 setlocal
 cd /d "%~dp0"
 
-set "PYTHON=%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-if not exist "%PYTHON%" set "PYTHON=python"
+set "PYTHON=python"
+if exist ".venv\Scripts\python.exe" set "PYTHON=.venv\Scripts\python.exe"
 
 "%PYTHON%" examples\play_snake.py %*
 exit /b %ERRORLEVEL%

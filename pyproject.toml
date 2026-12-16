@@ -34,7 +34,10 @@ all = ["keystone-engine>=0.9", "capstone>=5.0", "pytest>=7", "pycparser>=2.21"]
 uefi = "emuefi.cli:main"
 
 [project.urls]
-Homepage = "https://example.invalid/emuefi"
+Homepage = "https://github.com/fttt778/emu-efi"
+Repository = "https://github.com/fttt778/emu-efi"
+Issues = "https://github.com/fttt778/emu-efi/issues"
+Changelog = "https://github.com/fttt778/emu-efi/commits/main"
 
 [tool.setuptools.packages.find]
 include = ["emuefi*"]

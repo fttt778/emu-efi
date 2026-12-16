@@ -113,8 +113,13 @@ def _compile_and_run(source, workdir, compiler=None):
 
     for command in ([compiler, "-std=c11", "-o", str(exe_path), str(source_path)],
                     [compiler, "-std=gnu11", "-o", str(exe_path), str(source_path)]):
+        # Decode explicitly: ``text=True`` alone uses the locale encoding, and
+        # on a non-UTF-8 Windows console a compiler diagnostic with any other
+        # byte raises inside the reader thread -- replacing the error being
+        # reported with a UnicodeDecodeError.
         built = subprocess.run(command, cwd=workdir, capture_output=True,
-                               text=True, timeout=120)
+                               text=True, encoding="utf-8", errors="replace",
+                               timeout=120)
         if built.returncode == 0:
             break
     else:
@@ -123,7 +128,8 @@ def _compile_and_run(source, workdir, compiler=None):
             % (built.stdout, built.stderr))
 
     run = subprocess.run([str(exe_path)], cwd=workdir, capture_output=True,
-                         text=True, timeout=120)
+                         text=True, encoding="utf-8", errors="replace",
+                         timeout=120)
     if run.returncode != 0:
         raise AssertionError("the probe exited %d\n%s"
                              % (run.returncode, run.stderr))

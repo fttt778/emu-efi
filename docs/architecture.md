@@ -338,7 +338,7 @@ against, the first is not.
 ## keystone hangs on repeated assembly
 
 `pebuild.build()` is safe to call in a test suite; `tests/` assembles do it
-constantly and the suite runs in three seconds.
+constantly and the suite runs in about ten seconds.
 
 What is not safe is a loop that assembles dozens of times in one process, which
 is what a brute-force bisect does ("try every prefix until one fails"). On this

@@ -151,7 +151,8 @@ def main(argv=None):
         root.mkdir(parents=True, exist_ok=True)
         unpacked = subprocess.run(
             [str(archive), "-y", "-o%s" % root],
-            capture_output=True, text=True, timeout=600)
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=600)
         if unpacked.returncode != 0:
             print("extraction failed (%d)\n%s\n%s"
                   % (unpacked.returncode, unpacked.stdout, unpacked.stderr))

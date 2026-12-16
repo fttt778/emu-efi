@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/fttt778/emu-efi/blob/main/docs/README.md
+    about: Design, architecture and the lessons the project learned.

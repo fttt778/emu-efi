@@ -8,6 +8,7 @@ They are numbered in the order they were written, not in order of importance.
 
 | File | What it is | Read it when |
 |---|---|---|
+| [design.md](design.md) ([中文](design.zh-CN.md)) | The shape of the code: diagrams, memory map, module map, extension guide | First, after the README |
 | [architecture.md](architecture.md) | How the emulator works, and the traps that shaped it | Before changing `emulator.py`, `api.py`, `cheader.py` or `pebuild.py` |
 | [01-ace-notes.md](01-ace-notes.md) | What `uefi drivers` found on this machine, and why the emulator cannot run a Windows kernel driver | You are wondering what a driver analyser is doing in a UEFI project |
 | [02-real-binaries.md](02-real-binaries.md) | Seven defects found by running Windows' own EFI binaries against the fake firmware | Before trusting any test that was written against the emulator |
